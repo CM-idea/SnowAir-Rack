@@ -8,6 +8,8 @@ void RackConfig::Load(const SnowAirHost* host, void* user)
     if (host->config_get_bool) {
         enabled = host->config_get_bool(user, config_keys::kEnabled, true);
         autoCapture = host->config_get_bool(user, config_keys::kAutoCapture, true);
+        hideEnvelope = host->config_get_bool(user, config_keys::kHideEnvelope, false);
+        hideBasket = host->config_get_bool(user, config_keys::kHideBasket, false);
     }
     int mode = -1;
     if (host->config_get_int) {

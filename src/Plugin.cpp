@@ -24,6 +24,10 @@ const wchar_t* kLabelMaxMode = L"卡片数量";
 const wchar_t* kDescMaxMode =
     L"跟随屏幕：按当前显示器能放下的张数保留；不限制：全部保留，放不下的叠在两端";
 const wchar_t* kMaxModeLabels[] = {L"跟随屏幕", L"不限制"};
+const wchar_t* kLabelHideEnvelope = L"隐藏信封";
+const wchar_t* kDescHideEnvelope = L"开启后隐藏右端的信封入口（剪切板面板）";
+const wchar_t* kLabelHideBasket = L"隐藏置物篮";
+const wchar_t* kDescHideBasket = L"开启后隐藏右端的置物篮入口（截图历史）";
 
 /* 便签在轻雪剪切板里的标签，同时也用它把便签和普通文本区分开。 */
 constexpr wchar_t kNoteTag[] = L"便签";
@@ -1074,7 +1078,7 @@ void Plugin::OnSettingChanged(const wchar_t* key)
 
 int Plugin::SettingsCount() const
 {
-    return 5;
+    return 7;
 }
 
 bool Plugin::SettingsGet(int index, SnowAirSettingDesc* out) const
@@ -1128,6 +1132,24 @@ bool Plugin::SettingsGet(int index, SnowAirSettingDesc* out) const
         desc.desc = kDescAutoRetract;
         desc.type = SA_SET_BOOL;
         desc.default_bool = 1;
+        desc.min_value = 0;
+        desc.max_value = 1;
+        break;
+    case 5:
+        desc.key = config_keys::kHideEnvelope;
+        desc.label = kLabelHideEnvelope;
+        desc.desc = kDescHideEnvelope;
+        desc.type = SA_SET_BOOL;
+        desc.default_bool = 0;
+        desc.min_value = 0;
+        desc.max_value = 1;
+        break;
+    case 6:
+        desc.key = config_keys::kHideBasket;
+        desc.label = kLabelHideBasket;
+        desc.desc = kDescHideBasket;
+        desc.type = SA_SET_BOOL;
+        desc.default_bool = 0;
         desc.min_value = 0;
         desc.max_value = 1;
         break;

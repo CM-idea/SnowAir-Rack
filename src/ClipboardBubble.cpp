@@ -53,7 +53,6 @@ constexpr float kThumbW = 96.0f;
 constexpr float kThumbH = 48.0f;
 constexpr float kPanelH = 550.0f;
 constexpr UINT_PTR kCaretTimer = 0x51;
-constexpr int kTagBuffer = 8192;
 /* 搜索用的完整正文上限（字符）；卡片显示仍用宿主给的 240 字 label。 */
 constexpr int kSearchTextCap = 16384;
 /* 多文件路径 / 条目 id 的取回缓冲区。 */
@@ -62,6 +61,32 @@ constexpr int kEntryIdCap = 128;
 
 const wchar_t* const kFixedChips[] = {L"全部", L"截图", L"文本", L"录屏", L"图片", L"文件"};
 constexpr int kFixedChipCount = 6;
+
+/* 分类在宿主 local.json 的 clipCategories 里的稳定 key。
+   宿主的分类顺序是：全部 / 截图 / 文字 / 图片 / 文件 / 录屏 / 其他 / 贴图，
+   晾衣架只画其中前六个（+ 自定义），下标和宿主不同，所以这里按语义映射。 */
+std::wstring CategoryKeyOf(int builtin, const std::wstring& name)
+{
+    switch (builtin) {
+    case 1: return L"screenshot";
+    case 2: return L"text";
+    case 3: return L"record";   /* 晾衣架的「录屏」= 宿主的「录屏」 */
+    case 4: return L"image";
+    case 5: return L"files";
+    default: return name;
+    }
+}
+
+/* clipCategories 的 key → 晾衣架内置分类下标；不是晾衣架画的分类返回 -1。 */
+int BuiltinFromCategoryKey(const std::wstring& key)
+{
+    if (key == L"screenshot") return 1;
+    if (key == L"text") return 2;
+    if (key == L"record") return 3;
+    if (key == L"image") return 4;
+    if (key == L"files") return 5;
+    return -1;
+}
 
 std::wstring Lower(std::wstring text)
 {
@@ -103,6 +128,22 @@ std::wstring JoinLines(const std::vector<std::wstring>& items)
         out += item;
     }
     return out;
+}
+
+/* clipCategories 里的 custom / order / hidden 都是逗号分隔的字符串。 */
+std::vector<std::wstring> SplitCommaList(const std::wstring& text)
+{
+    std::vector<std::wstring> names;
+    size_t start = 0;
+    while (start <= text.size()) {
+        const size_t comma = text.find(L',', start);
+        const std::wstring part = Trim(text.substr(
+            start, comma == std::wstring::npos ? std::wstring::npos : comma - start));
+        if (!part.empty()) names.push_back(part);
+        if (comma == std::wstring::npos) break;
+        start = comma + 1;
+    }
+    return names;
 }
 
 std::wstring FormatWhen(long long ms)
@@ -421,12 +462,6 @@ bool ClipboardBubble::ContainsPoint(POINT screen) const
            screen.y < rect.bottom;
 }
 
-std::wstring ClipboardBubble::EntryKey(const Entry& entry) const
-{
-    if (!entry.path.empty()) return entry.path;
-    return L"text:" + entry.label;
-}
-
 void ClipboardBubble::RefreshVisibleCategories()
 {
     visibleCats_.clear();
@@ -467,161 +502,228 @@ bool ClipboardBubble::CategoryMatches(const Entry& entry, const Category& catego
     case 5: return entry.kind == SNOWAIR_ENTRY_FILES;
     default: break;
     }
-    const auto it = assignments_.find(EntryKey(entry));
-    if (it == assignments_.end()) return false;
-    for (const auto& name : it->second) {
-        if (name == category.name) return true;
+    for (const auto& tag : entry.tags) {
+        if (tag == category.name) return true;
     }
     return false;
 }
 
 void ClipboardBubble::LoadCategories()
 {
+    /* 分类跟轻雪剪切板共用列表（clipCategories.custom）；导航顺序 / 隐藏是插件自己的
+       UI 状态（rack.categoryPrefs），不和轻雪同步。标签是标签：分类里的条目沿用轻雪
+       的规则看同名标签，但删分类 / 改名分类都不会动条目上的标签。 */
     categories_.clear();
-    assignments_.clear();
     for (int i = 0; i < kFixedChipCount; ++i) {
         Category category;
         category.name = kFixedChips[i];
         category.builtin = i;
         categories_.push_back(std::move(category));
     }
-    std::vector<BYTE> bytes;
-    std::string text;
-    const bool fromHost = RackHostDataLoad(host_, L"rack.categories", text);
-    if (!fromHost) {
-        const std::wstring path = util::JoinPath(util::GetDataDir(), L"clip-categories.json");
-        if (!util::ReadFileBytes(path, bytes) || bytes.empty()) {
-            RefreshVisibleCategories();
-            return;
-        }
-        text.assign(bytes.begin(), bytes.end());
-    }
-    if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF &&
-        static_cast<unsigned char>(text[1]) == 0xBB &&
-        static_cast<unsigned char>(text[2]) == 0xBF) {
-        text.erase(0, 3);
-    }
-    json::Value root;
-    if (!json::Parse(text, root)) {
-        RefreshVisibleCategories();
-        return;
-    }
-    const json::Value* list = root.Get("categories");
-    if (list && list->type == json::Type::Array) {
-        std::vector<Category> loaded;
-        bool hasBuiltin = false;
-        for (const auto& value : list->array) {
-            if (value.type == json::Type::String) {
-                const std::wstring name = Trim(util::Utf8ToWide(value.text));
-                if (name.empty()) continue;
-                Category category;
-                category.name = name;
-                loaded.push_back(std::move(category));
-                continue;
-            }
-            if (value.type != json::Type::Object) continue;
-            Category category;
-            if (const json::Value* n = value.Get("name")) {
-                if (n->type == json::Type::String) category.name = Trim(util::Utf8ToWide(n->text));
-            }
-            if (const json::Value* b = value.Get("builtin")) {
-                if (b->type == json::Type::Number) category.builtin = static_cast<int>(b->number);
-            }
-            if (const json::Value* h = value.Get("hidden")) {
-                if (h->type == json::Type::Bool) category.hidden = h->boolean;
-            }
-            if (category.builtin >= 0 && category.builtin < kFixedChipCount) {
-                category.name = kFixedChips[category.builtin];
-                hasBuiltin = true;
-            }
-            if (!category.name.empty()) loaded.push_back(std::move(category));
-        }
-        if (!loaded.empty()) {
-            if (!hasBuiltin) {
-                std::vector<Category> all;
-                for (int i = 0; i < kFixedChipCount; ++i) {
-                    Category category;
-                    category.name = kFixedChips[i];
-                    category.builtin = i;
-                    all.push_back(std::move(category));
-                }
-                for (auto& category : loaded) {
-                    if (category.builtin < 0) all.push_back(std::move(category));
-                }
-                loaded.swap(all);
-            }
-            categories_ = std::move(loaded);
-        }
-    }
-    if (const json::Value* assigned = root.Get("assignments")) {
-        if (assigned->type == json::Type::Object) {
-            for (const auto& kv : assigned->object) {
-                if (kv.second.type != json::Type::Array) continue;
-                std::vector<std::wstring> names;
-                for (const auto& v : kv.second.array) {
-                    if (v.type != json::Type::String) continue;
-                    std::wstring name = Trim(util::Utf8ToWide(v.text));
-                    if (!name.empty()) names.push_back(std::move(name));
-                }
-                if (!names.empty()) {
-                    assignments_[util::Utf8ToWide(kv.first)] = std::move(names);
-                }
-            }
-        }
-    }
-    if (!fromHost) SaveCategories();
-    RefreshVisibleCategories();
-}
 
+    auto findCategory = [&](const std::wstring& name) {
+        for (const auto& category : categories_) {
+            if (category.name == name) return true;
+        }
+        return false;
+    };
+
+    std::wstring order;
+    std::wstring hidden;
+
+    std::string shared;
+    if (RackHostDataLoad(host_, L"clipCategories", shared) && !shared.empty()) {
+        if (shared.size() >= 3 && static_cast<unsigned char>(shared[0]) == 0xEF) shared.erase(0, 3);
+        json::Value root;
+        if (json::Parse(shared, root)) {
+            /* 只认分类名：order / hidden 是轻雪自己的，不读也不写。 */
+            const json::Value* custom = root.Get("custom");
+            if (custom && custom->type == json::Type::String) {
+                for (const auto& name : SplitCommaList(util::Utf8ToWide(custom->text))) {
+                    if (findCategory(name)) continue;
+                    Category category;
+                    category.name = name;
+                    categories_.push_back(std::move(category));
+                }
+            }
+        }
+    }
+
+    std::string prefs;
+    const bool havePrefs =
+        RackHostDataLoad(host_, L"rack.categoryPrefs", prefs) && !prefs.empty();
+    bool migrated = false;
+    if (havePrefs) {
+        if (prefs.size() >= 3 && static_cast<unsigned char>(prefs[0]) == 0xEF) prefs.erase(0, 3);
+        json::Value root;
+        if (json::Parse(prefs, root)) {
+            auto readString = [&](const char* key) {
+                const json::Value* value = root.Get(key);
+                return (value && value->type == json::Type::String)
+                    ? util::Utf8ToWide(value->text) : std::wstring{};
+            };
+            order = readString("order");
+            hidden = readString("hidden");
+        }
+    } else {
+        /* 旧版把分类列表、顺序、隐藏都写在 rack.categories（或 clip-categories.json）里：
+           第一次升级时把分类名并进 clipCategories，顺序 / 隐藏迁到 rack.categoryPrefs。 */
+        std::string legacy;
+        if (!RackHostDataLoad(host_, L"rack.categories", legacy)) {
+            std::vector<BYTE> bytes;
+            const std::wstring path = util::JoinPath(util::GetDataDir(), L"clip-categories.json");
+            if (util::ReadFileBytes(path, bytes) && !bytes.empty()) {
+                legacy.assign(bytes.begin(), bytes.end());
+            }
+        }
+        if (legacy.size() >= 3 && static_cast<unsigned char>(legacy[0]) == 0xEF &&
+            static_cast<unsigned char>(legacy[1]) == 0xBB &&
+            static_cast<unsigned char>(legacy[2]) == 0xBF) {
+            legacy.erase(0, 3);
+        }
+        json::Value legacyRoot;
+        if (!legacy.empty() && json::Parse(legacy, legacyRoot)) {
+            const json::Value* list = legacyRoot.Get("categories");
+            if (list && list->type == json::Type::Array) {
+                for (const auto& value : list->array) {
+                    std::wstring name;
+                    int builtin = -1;
+                    bool isHidden = false;
+                    if (value.type == json::Type::String) {
+                        name = Trim(util::Utf8ToWide(value.text));
+                    } else if (value.type == json::Type::Object) {
+                        if (const json::Value* n = value.Get("name")) {
+                            if (n->type == json::Type::String) name = Trim(util::Utf8ToWide(n->text));
+                        }
+                        if (const json::Value* b = value.Get("builtin")) {
+                            if (b->type == json::Type::Number) builtin = static_cast<int>(b->number);
+                        }
+                        if (const json::Value* h = value.Get("hidden")) {
+                            if (h->type == json::Type::Bool) isHidden = h->boolean;
+                        }
+                    }
+                    if (name.empty()) continue;
+                    if (builtin >= 0 && builtin < kFixedChipCount) {
+                        if (builtin == 0) continue;
+                        const size_t index = static_cast<size_t>(builtin);
+                        categories_[index].hidden = isHidden;
+                        if (!order.empty()) order.push_back(L',');
+                        order += CategoryKeyOf(builtin, categories_[index].name);
+                        continue;
+                    }
+                    if (!findCategory(name)) {
+                        Category category;
+                        category.name = name;
+                        category.hidden = isHidden;
+                        categories_.push_back(std::move(category));
+                    }
+                    if (!order.empty()) order.push_back(L',');
+                    order += name;
+                }
+                migrated = true;
+            }
+        }
+    }
+
+    /* hidden / order 都是插件自己的：内置分类用稳定 key，自定义分类用名字。 */
+    for (const auto& key : SplitCommaList(hidden)) {
+        const int builtin = BuiltinFromCategoryKey(key);
+        for (auto& category : categories_) {
+            const bool match = builtin >= 0
+                ? category.builtin == builtin
+                : (category.builtin < 0 && category.name == key);
+            if (match) category.hidden = true;
+        }
+    }
+    if (!order.empty() && categories_.size() > 1) {
+        std::vector<Category> rest(categories_.begin() + 1, categories_.end());
+        std::vector<bool> used(rest.size(), false);
+        std::vector<Category> sorted;
+        sorted.reserve(rest.size());
+        for (const auto& key : SplitCommaList(order)) {
+            for (size_t i = 0; i < rest.size(); ++i) {
+                if (used[i]) continue;
+                if (CategoryKeyOf(rest[i].builtin, rest[i].name) != key) continue;
+                sorted.push_back(rest[i]);
+                used[i] = true;
+                break;
+            }
+        }
+        for (size_t i = 0; i < rest.size(); ++i) {
+            if (!used[i]) sorted.push_back(rest[i]);
+        }
+        categories_.resize(1);
+        for (auto& category : sorted) categories_.push_back(std::move(category));
+    }
+
+    RefreshVisibleCategories();
+    /* 旧分类名 / 顺序 / 隐藏已经迁进宿主：立刻写回。 */
+    if (migrated) SaveCategories();
+}
 void ClipboardBubble::SaveCategories()
 {
-    std::string output = "{\n  \"version\": 2,\n  \"categories\": [\n";
-    bool first = true;
-    for (const auto& category : categories_) {
-        if (!first) output += ",\n";
-        first = false;
-        output += "    { \"name\": ";
-        output += json::Quote(util::WideToUtf8(category.name));
-        output += ", \"builtin\": ";
-        output += std::to_string(category.builtin);
-        output += ", \"hidden\": ";
-        output += category.hidden ? "true" : "false";
-        output += " }";
-    }
-    output += "\n  ],\n  \"assignments\": {";
-    first = true;
-    for (const auto& kv : assignments_) {
-        if (kv.second.empty()) continue;
-        if (!first) output += ",";
-        first = false;
-        output += "\n    ";
-        output += json::Quote(util::WideToUtf8(kv.first));
-        output += ": [";
-        for (size_t i = 0; i < kv.second.size(); ++i) {
-            if (i) output += ", ";
-            output += json::Quote(util::WideToUtf8(kv.second[i]));
+    /* 轻雪的 clipCategories 只更新 custom（分类名）；order / hidden 是轻雪自己的，
+       原样读出来再写回，不做同步。晾衣架自己的顺序 / 隐藏写 rack.categoryPrefs。 */
+    std::string existingOrder;
+    std::string existingHidden;
+    std::string shared;
+    if (RackHostDataLoad(host_, L"clipCategories", shared) && !shared.empty()) {
+        if (shared.size() >= 3 && static_cast<unsigned char>(shared[0]) == 0xEF) shared.erase(0, 3);
+        json::Value root;
+        if (json::Parse(shared, root)) {
+            auto readUtf8 = [&](const char* key) {
+                const json::Value* value = root.Get(key);
+                return (value && value->type == json::Type::String) ? value->text : std::string{};
+            };
+            existingOrder = readUtf8("order");
+            existingHidden = readUtf8("hidden");
         }
-        output += "]";
     }
-    output += "\n  }\n}\n";
-    if (RackHostDataSave(host_, L"rack.categories", output)) return;
-    const std::wstring path = util::JoinPath(util::GetDataDir(), L"clip-categories.json");
-    if (!util::WriteFileBytes(path, output.data(), output.size())) {
-        RackLog(L"ClipboardBubble: failed to write %s", path.c_str());
+
+    std::wstring custom;
+    std::wstring order;
+    std::wstring hidden;
+    auto appendKey = [](std::wstring& target, const std::wstring& key) {
+        if (key.empty()) return;
+        if (!target.empty()) target.push_back(L',');
+        target += key;
+    };
+    for (const auto& category : categories_) {
+        if (category.builtin < 0) appendKey(custom, category.name);
+    }
+    for (const auto& category : categories_) {
+        if (category.builtin == 0) continue;
+        appendKey(order, CategoryKeyOf(category.builtin, category.name));
+    }
+    for (const auto& category : categories_) {
+        if (!category.hidden || category.builtin == 0) continue;
+        appendKey(hidden, CategoryKeyOf(category.builtin, category.name));
+    }
+
+    std::string output = "{\"custom\":";
+    output += json::Quote(util::WideToUtf8(custom));
+    if (!existingOrder.empty()) {
+        output += ",\"order\":";
+        output += json::Quote(existingOrder);
+    }
+    if (!existingHidden.empty()) {
+        output += ",\"hidden\":";
+        output += json::Quote(existingHidden);
+    }
+    output += "}";
+    if (!RackHostDataSave(host_, L"clipCategories", output)) {
+        RackLog(L"ClipboardBubble: host rejected clipCategories, kept in memory only");
+    }
+
+    std::string prefs = "{\"order\":";
+    prefs += json::Quote(util::WideToUtf8(order));
+    prefs += ",\"hidden\":";
+    prefs += json::Quote(util::WideToUtf8(hidden));
+    prefs += "}";
+    if (!RackHostDataSave(host_, L"rack.categoryPrefs", prefs)) {
+        RackLog(L"ClipboardBubble: failed to save category prefs");
     }
 }
-
-void ClipboardBubble::RefreshCategories()
-{
-    hostTags_.clear();
-    if (host_ && host_->entry_all_tags) {
-        std::vector<wchar_t> buffer(kTagBuffer, L'\0');
-        host_->entry_all_tags(host_->user, buffer.data(), kTagBuffer);
-        hostTags_ = SplitLines(buffer.data());
-    }
-    RefreshVisibleCategories();
-}
-
 void ClipboardBubble::RebuildShown()
 {
     shown_.clear();
@@ -1246,11 +1348,8 @@ void ClipboardBubble::DeleteCategory(int index)
     if (index < 0 || index >= static_cast<int>(categories_.size())) return;
     if (categories_[static_cast<size_t>(index)].builtin >= 0) return;
     const std::wstring name = categories_[static_cast<size_t>(index)].name;
+    /* 分类是导航、标签是卡片内容：删分类只删导航，不碰条目上的标签。 */
     categories_.erase(categories_.begin() + index);
-    for (auto& kv : assignments_) {
-        auto& names = kv.second;
-        names.erase(std::remove(names.begin(), names.end(), name), names.end());
-    }
     SaveCategories();
     RefreshVisibleCategories();
     RebuildShown();
@@ -1452,9 +1551,9 @@ bool ClipboardBubble::CategoryHasItems(int index) const
 {
     if (index < 0 || index >= static_cast<int>(categories_.size())) return false;
     const std::wstring& name = categories_[static_cast<size_t>(index)].name;
-    for (const auto& kv : assignments_) {
-        for (const auto& assigned : kv.second) {
-            if (assigned == name) return true;
+    for (const auto& entry : entries_) {
+        for (const auto& tag : entry.tags) {
+            if (tag == name) return true;
         }
     }
     return false;
@@ -2385,7 +2484,7 @@ void ClipboardBubble::PaintModals(ID2D1RenderTarget* target, const Brushes& b)
     /* 分类：选中=实心主色，未选中=描边（SnowAir 选中胶囊的写法），可明确区分。 */
     for (const auto& c : layout.catChips) {
         const bool selected =
-            std::find(editCats_.begin(), editCats_.end(), c.index) != editCats_.end();
+            std::find(tagSelection_.begin(), tagSelection_.end(), c.text) != tagSelection_.end();
         const D2D1_ROUNDED_RECT rounded = D2D1::RoundedRect(c.rect, 4.0f * s, 4.0f * s);
         if (selected) {
             target->FillRoundedRectangle(rounded, b.primary.Get());
@@ -2461,7 +2560,6 @@ void ClipboardBubble::Open(int screenX, int screenY, float scale, const Theme& t
     hoveredSettingsAdd_ = false;
     deleteConfirm_ = -1;
     renamingCategory_ = -1;
-    editCats_.clear();
     hoveredGear_ = false;
     gearPressed_ = false;
     if (edit_) {
@@ -2474,7 +2572,9 @@ void ClipboardBubble::Open(int screenX, int screenY, float scale, const Theme& t
     width_ = kBubbleW * scale_;
     EnsureFormats(scale_);
     LoadEntries();
-    RefreshCategories();
+    /* 分类名每次打开都从轻雪的 clipCategories 重读，轻雪里新建/删除的分类不用重启就能跟上；
+       顺序/隐藏用插件自己的 rack.categoryPrefs。 */
+    LoadCategories();
     RebuildShown();
 
     const int w = static_cast<int>(std::lround(width_));
@@ -2780,18 +2880,7 @@ void ClipboardBubble::OpenTagEditor(int entryIndex)
     categoryEditorOpen_ = false;
     tagEditorEntry_ = entryIndex;
     tagSelection_ = entries_[static_cast<size_t>(entryIndex)].tags;
-    editCats_.clear();
-    const std::wstring key = EntryKey(entries_[static_cast<size_t>(entryIndex)]);
-    const auto assigned = assignments_.find(key);
-    if (assigned != assignments_.end()) {
-        for (int i = 0; i < static_cast<int>(categories_.size()); ++i) {
-            if (categories_[static_cast<size_t>(i)].builtin >= 0) continue;
-            if (std::find(assigned->second.begin(), assigned->second.end(),
-                          categories_[static_cast<size_t>(i)].name) != assigned->second.end()) {
-                editCats_.push_back(i);
-            }
-        }
-    }
+    /* 分类 chip 的选中状态直接看标签：分类名就是标签名，两边共用同一份数据 */
     if (edit_) ShowWindow(edit_, SW_HIDE);
     CreateModalEdit();
     if (modalEdit_) {
@@ -2818,20 +2907,6 @@ void ClipboardBubble::CloseTagEditor(bool save)
                                   joined.c_str());
         }
         entries_[static_cast<size_t>(entryIndex)].tags = tagSelection_;
-        {
-            const std::wstring key = EntryKey(entries_[static_cast<size_t>(entryIndex)]);
-            std::vector<std::wstring> names;
-            for (int index : editCats_) {
-                if (index >= 0 && index < static_cast<int>(categories_.size()) &&
-                    categories_[static_cast<size_t>(index)].builtin < 0) {
-                    names.push_back(categories_[static_cast<size_t>(index)].name);
-                }
-            }
-            if (names.empty()) assignments_.erase(key);
-            else assignments_[key] = names;
-            SaveCategories();
-        }
-        RefreshCategories();
     }
     tagEditorOpen_ = false;
     tagEditorEntry_ = -1;
@@ -2872,7 +2947,10 @@ void ClipboardBubble::CloseCategoryEditor(bool save)
     if (renamingCategory_ >= 0) {
         const int index = renamingCategory_;
         renamingCategory_ = -1;
-        if (save && modalEdit_ && index >= 0 && index < static_cast<int>(categories_.size())) {
+        /* 默认分类（截图 / 文本 / 录屏 / 图片 / 文件）是固定的内置分类，不能改名；
+           只有自定义分类才允许重命名。 */
+        if (save && modalEdit_ && index >= 0 && index < static_cast<int>(categories_.size()) &&
+            categories_[static_cast<size_t>(index)].builtin < 0) {
             const int length = GetWindowTextLengthW(modalEdit_);
             std::wstring text(static_cast<size_t>(length) + 1, L'\0');
             if (length > 0) GetWindowTextW(modalEdit_, text.data(), length + 1);
@@ -2888,12 +2966,8 @@ void ClipboardBubble::CloseCategoryEditor(bool save)
                     }
                 }
                 if (!exists && text != old) {
+                    /* 分类是导航、标签是卡片内容：改名只改导航名，不碰标签。 */
                     categories_[static_cast<size_t>(index)].name = text;
-                    for (auto& kv : assignments_) {
-                        for (auto& name : kv.second) {
-                            if (name == old) name = text;
-                        }
-                    }
                     SaveCategories();
                     RefreshVisibleCategories();
                     RebuildShown();
@@ -2930,7 +3004,7 @@ void ClipboardBubble::CloseCategoryEditor(bool save)
                 category.name = text;
                 categories_.push_back(std::move(category));
                 SaveCategories();
-                RefreshCategories();
+                RefreshVisibleCategories();
                 for (int i = 0; i < static_cast<int>(visibleCats_.size()); ++i) {
                     if (categories_[static_cast<size_t>(visibleCats_[static_cast<size_t>(i)])].name == text) {
                         ScrollToShowChip(i);
@@ -3349,9 +3423,9 @@ LRESULT ClipboardBubble::HandleMessage(UINT message, WPARAM wParam, LPARAM lPara
             if (tagEditorOpen_) {
                 for (const auto& chip : tagLayout.catChips) {
                     if (!rack::PointIn(chip.rect, mx, my)) continue;
-                    auto it = std::find(editCats_.begin(), editCats_.end(), chip.index);
-                    if (it == editCats_.end()) editCats_.push_back(chip.index);
-                    else editCats_.erase(it);
+                    auto it = std::find(tagSelection_.begin(), tagSelection_.end(), chip.text);
+                    if (it == tagSelection_.end()) tagSelection_.push_back(chip.text);
+                    else tagSelection_.erase(it);
                     Render();
                     return 0;
                 }
@@ -3454,7 +3528,6 @@ LRESULT ClipboardBubble::HandleMessage(UINT message, WPARAM wParam, LPARAM lPara
                             host_->entry_delete(host_->user, entry.hostIndex);
                         }
                         LoadEntries();
-                        RefreshCategories();
                         Reload(false);
                         /* 删的是视口上方的行：内容整体上移，滚动量跟着减掉这一行；
                            删视口里的行则保持滚动量，下面的卡片顺次上移一格。 */

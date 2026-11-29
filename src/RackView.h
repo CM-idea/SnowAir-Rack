@@ -146,6 +146,12 @@ public:
     void SetUiDark(bool dark) { uiDark_ = dark; }
     /* 轻雪「停用历史记录」：篮子连同角标一起隐藏，信封右移占住原来的位置。 */
     void SetHistoryDisabled(bool disabled);
+    /* 设置里的「隐藏信封 / 隐藏置物篮」：只隐藏入口本身，数据不动。
+       两个都隐藏时卡片可以用满整行右端。 */
+    void SetEnvelopeHidden(bool hidden);
+    void SetBasketHidden(bool hidden);
+    bool EnvelopeVisible() const { return !envelopeHidden_; }
+    bool BasketVisible() const { return !historyDisabled_ && !basketHidden_; }
 
     void Draw(ID2D1RenderTarget* target, const std::vector<Item>& items, const Theme& theme,
               float expandAmount, float swaySeconds, float basketHover, float paper0,
@@ -334,6 +340,8 @@ private:
     D2D1_RECT_F basketRect_{};
     D2D1_RECT_F envelopeRect_{};
     bool historyDisabled_ = false;
+    bool envelopeHidden_ = false;
+    bool basketHidden_ = false;
     /* 信封换槽位时和卡片共用同一套弹簧：位置逐帧跟随目标。 */
     float envelopeX_ = 0.0f;
     float envelopeXVelocity_ = 0.0f;

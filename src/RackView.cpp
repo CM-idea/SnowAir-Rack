@@ -800,10 +800,19 @@ RackLayout RackView::Layout(const std::vector<Item>& items, float maxWidth, floa
        右侧不留空带。滚动/容量始终按不预留的宽度算，来回滚动不会整排跳动。 */
     const float leftAnchor = kOuterPad * s;
     const float accessoryRightEdge = result.width - kOuterPad * s;
+    const bool basketShown = !historyDisabled_ && !basketHidden_;
+    const bool envelopeShown = !envelopeHidden_;
+    const float basketCenterX = accessoryRightEdge - 78.0f * s;
+    const float envelopeSlotCenter = accessoryRightEdge - (basketShown ? 196.0f : 78.0f) * s;
+    /* 右叠组和可见行让到最靠右的那个可见配件：信封在就让到信封左缘，
+       信封不在但篮子在就让到篮子左缘，两个都收起时整行一直用到右端。 */
     const float stackEnvelopeCenter =
-        accessoryRightEdge - (historyDisabled_ ? 78.0f : 196.0f) * s;
-    const float stackEnvelopeLeft = stackEnvelopeCenter - 35.0f * s;
-    const float rightAnchor = stackEnvelopeLeft - kOuterPad * s;
+        envelopeShown ? envelopeSlotCenter : (basketShown ? basketCenterX : accessoryRightEdge);
+    const float stackEnvelopeLeft =
+        envelopeShown ? stackEnvelopeCenter - 35.0f * s
+                      : (basketShown ? basketCenterX - 54.0f * s : accessoryRightEdge);
+    const float rightAnchor =
+        (envelopeShown || basketShown) ? stackEnvelopeLeft - kOuterPad * s : accessoryRightEdge;
     const float rightBand = capacityWidth + 2.0f * stackStep + 8.0f * s;
     float rowLeft = leftAnchor + stackBand;
     float rowRight = rightAnchor;
@@ -1187,7 +1196,7 @@ RackLayout RackView::Layout(const std::vector<Item>& items, float maxWidth, floa
     const float accessoriesRight = result.width - kOuterPad * s;
     const float basketCenter = accessoriesRight - 78.0f * s;
     const float envelopeTarget =
-        accessoriesRight - (historyDisabled_ ? 78.0f : 196.0f) * s;
+        accessoriesRight - (BasketVisible() ? 196.0f : 78.0f) * s;
     if (!envelopeXPrimed_) {
         envelopeX_ = envelopeTarget;
         envelopeXVelocity_ = 0.0f;
@@ -1203,19 +1212,23 @@ RackLayout RackView::Layout(const std::vector<Item>& items, float maxWidth, floa
         const float t = rack::Clamp((x - result.lineStart) / accessoryLineSpan, 0.0f, 1.0f);
         return result.lineY + 4.0f * result.sag * t * (1.0f - t);
     };
-    if (historyDisabled_) {
+    if (!BasketVisible()) {
         basketRect_ = {};
     } else {
         const float basketTop = ropeYAt(basketCenter) - 14.0f * s;
         basketRect_ = D2D1::RectF(basketCenter - 54.0f * s, basketTop + 24.0f * s,
                                   basketCenter + 54.0f * s, basketTop + 112.0f * s);
     }
-    const float envelopeTop = ropeYAt(envelopeCenter) + 8.0f * s;
-    const float envelopeWidth = 70.0f * s;
-    const float envelopeHeight = envelopeWidth * 376.0f / 340.0f;
-    envelopeRect_ = D2D1::RectF(envelopeCenter - envelopeWidth * 0.5f, envelopeTop,
-                                envelopeCenter + envelopeWidth * 0.5f,
-                                envelopeTop + envelopeHeight + 26.0f * s);
+    if (!EnvelopeVisible()) {
+        envelopeRect_ = {};
+    } else {
+        const float envelopeTop = ropeYAt(envelopeCenter) + 8.0f * s;
+        const float envelopeWidth = 70.0f * s;
+        const float envelopeHeight = envelopeWidth * 376.0f / 340.0f;
+        envelopeRect_ = D2D1::RectF(envelopeCenter - envelopeWidth * 0.5f, envelopeTop,
+                                    envelopeCenter + envelopeWidth * 0.5f,
+                                    envelopeTop + envelopeHeight + 26.0f * s);
+    }
     layout_ = result;
     return result;
 }
@@ -1618,7 +1631,7 @@ float RackView::EnvelopeCenterX() const
     if (envelopeXPrimed_) {
         return envelopeX_;
     }
-    return layout_.width - kOuterPad * scale_ - (historyDisabled_ ? 78.0f : 196.0f) * scale_;
+    return layout_.width - kOuterPad * scale_ - (BasketVisible() ? 196.0f : 78.0f) * scale_;
 }
 D2D1_POINT_2F RackView::EnvelopeBadgeCenter() const
 {
@@ -1629,7 +1642,7 @@ D2D1_POINT_2F RackView::EnvelopeBadgeCenter() const
     const float ropeY = layout_.lineY + 4.0f * layout_.sag * t * (1.0f - t);
     const float envelopeBottom = ropeY + 8.0f * s + 70.0f * s * 376.0f / 340.0f;
     float badgeTop = envelopeBottom + 2.0f * s;
-    if (!historyDisabled_) {
+    if (BasketVisible()) {
         const float basketCenter = layout_.width - kOuterPad * s - 78.0f * s;
         const float bt = rack::Clamp((basketCenter - layout_.lineStart) / span, 0.0f, 1.0f);
         const float basketBottom =
@@ -1763,7 +1776,28 @@ void RackView::SetHistoryDisabled(bool disabled)
         return;
     }
     historyDisabled_ = disabled;
-    if (disabled) {
+    if (!BasketVisible()) {
+        basketRect_ = {};
+    }
+}
+void RackView::SetEnvelopeHidden(bool hidden)
+{
+    if (envelopeHidden_ == hidden) {
+        return;
+    }
+    envelopeHidden_ = hidden;
+    if (hidden) {
+        envelopeRect_ = {};
+        envelopeSliding_ = false;
+    }
+}
+void RackView::SetBasketHidden(bool hidden)
+{
+    if (basketHidden_ == hidden) {
+        return;
+    }
+    basketHidden_ = hidden;
+    if (!BasketVisible()) {
         basketRect_ = {};
     }
 }
@@ -1781,7 +1815,7 @@ void RackView::BeginRemove(int index, const Item& item, bool toBasket)
     }
     removed.removedMs = rack::NowMs();
     /* 篮子藏起来后没有可落的地方，退回成从绳上掉落。 */
-    removed.toBasket = toBasket && !historyDisabled_;
+    removed.toBasket = toBasket && BasketVisible();
     removed_.push_back(std::move(removed));
 }
 void RackView::DrawRemoved(ID2D1RenderTarget* target, float s)
@@ -2253,7 +2287,7 @@ void RackView::DrawAccessories(ID2D1RenderTarget* target, const Theme& theme, fl
     const float envelopeBottom =
         ropeYAt(envelopeCenter) + 8.0f * s + 70.0f * s * 376.0f / 340.0f;
     float badgeTop = envelopeBottom + 2.0f * s;
-    if (!historyDisabled_) {
+    if (BasketVisible()) {
         const float basketBottom = ropeYAt(basketCenter) - 14.0f * s + 112.0f * s;
         badgeTop = std::max(envelopeBottom, basketBottom) + 2.0f * s;
     }
@@ -2263,7 +2297,7 @@ void RackView::DrawAccessories(ID2D1RenderTarget* target, const Theme& theme, fl
     const ImageBitmap* basket = basketTheme_[themeIndex].valid()
                                    ? &basketTheme_[themeIndex]
                                    : &basket_;
-    if (!historyDisabled_ && basket && basket->valid()) {
+    if (BasketVisible() && basket && basket->valid()) {
         const float basketHoverAmount = basketHover;
         const float basketSize = kBasketSize * s * kBasketScale[themeIndex];
         const float hookDrop = kBasketHookDrop * s * kBasketScale[themeIndex];
@@ -2309,7 +2343,7 @@ void RackView::DrawAccessories(ID2D1RenderTarget* target, const Theme& theme, fl
     const ImageBitmap* envelopeFront = envelopeThemeFront_[themeIndex].valid()
                                            ? &envelopeThemeFront_[themeIndex]
                                            : &envelopeFront_;
-    if (envelopeBack && envelopeBack->valid()) {
+    if (envelopeBack && envelopeBack->valid() && EnvelopeVisible()) {
         const float envelopeWidth = 70.0f * s;
         const float envelopeHeight = envelopeWidth * 376.0f / 340.0f;
         const float top = ropeYAt(envelopeCenter) + 8.0f * s;
@@ -3529,11 +3563,11 @@ RackHit RackView::HitTest(float x, float y, float scale) const
     }
 
     /* 配件画在卡片上面，命中也要先判配件，否则压在信封下的卡会抢点击。 */
-    if (rack::PointIn(envelopeRect_, x, y)) {
+    if (EnvelopeVisible() && rack::PointIn(envelopeRect_, x, y)) {
         hit.part = RackPart::Envelope;
         return hit;
     }
-    if (!historyDisabled_ && rack::PointIn(basketRect_, x, y)) {
+    if (BasketVisible() && rack::PointIn(basketRect_, x, y)) {
         hit.part = RackPart::Basket;
         return hit;
     }

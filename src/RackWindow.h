@@ -107,6 +107,8 @@ private:
     void EnsureVisible();
     /* 璇昏交闆殑銆屽仠鐢ㄥ巻鍙茶褰曘€嶏紝鍙樹簡灏遍噸鏂板竷灞€骞堕噸缁樸€?*/
     void RefreshHistoryDisabled();
+    /* 设置里的「隐藏信封 / 隐藏置物篮」：同步到 view，变了就重新布局并重绘。 */
+    void RefreshAccessoryVisibility();
     void PositionForMonitor(HMONITOR monitor);
     void StartAnimation(float target);
     void UpdateHover();
@@ -283,6 +285,8 @@ private:
     bool hiddenForFullscreen_ = false;
     bool needsLayout_ = false;
     bool historyDisabled_ = false;
+    bool envelopeHidden_ = false;
+    bool basketHidden_ = false;
     /* 姣忔灞曞紑鍙煡涓€娆℃枃浠舵槸鍚﹁繕鍦紱涓嶅仛瀹氭椂杞銆?*/
     bool missingChecked_ = false;
     /* 鏄剧ず鏂瑰紡锛? 鎮仠灞曞紑銆? 蹇嵎閿垏鎹€? 甯搁┗鏄剧ず銆?*/

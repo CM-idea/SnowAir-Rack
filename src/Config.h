@@ -13,6 +13,9 @@ inline constexpr wchar_t kMaxMode[] = L"rack.max_mode";
 inline constexpr wchar_t kMaxItems[] = L"rack.max_items";
 inline constexpr wchar_t kAutoCapture[] = L"rack.auto_capture";
 inline constexpr wchar_t kSize[] = L"rack.size";
+/* 隐藏右端的两个入口：信封（剪切板面板）/ 篮子（截图历史）。 */
+inline constexpr wchar_t kHideEnvelope[] = L"rack.hide_envelope";
+inline constexpr wchar_t kHideBasket[] = L"rack.hide_basket";
 } /* namespace config_keys */
 
 /* 0=悬停展开，1=快捷键切换（默认隐藏），2=常驻显示（默认显示）。 */
@@ -31,6 +34,9 @@ struct RackConfig {
     int maxMode = 0;
     bool autoCapture = true;
     int size = 1;   // 0 small, 1 medium, 2 large
+    /* 开启后隐藏右端的入口：信封（剪切板面板）/ 篮子（截图历史）。 */
+    bool hideEnvelope = false;
+    bool hideBasket = false;
 
     float CardScale() const;
     void Load(const SnowAirHost* host, void* user);

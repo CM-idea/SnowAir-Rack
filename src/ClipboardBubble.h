@@ -115,7 +115,6 @@ private:
     std::unordered_map<std::wstring, uint64_t> contentHashes_;
     void LoadCategories();
     void SaveCategories();
-    void RefreshCategories();
     void RebuildShown();
     void MeasureCards();
     void Reload(bool resetScroll);
@@ -289,7 +288,6 @@ private:
     bool tagEditorOpen_ = false;
     int tagEditorEntry_ = -1;
     std::vector<std::wstring> tagSelection_;
-    std::vector<int> editCats_;
 
     /* 分类设置 */
     struct Category {
@@ -299,9 +297,6 @@ private:
     };
     std::vector<Category> categories_;
     std::vector<int> visibleCats_;
-    std::map<std::wstring, std::vector<std::wstring>> assignments_;
-    std::vector<std::wstring> hostTags_;
-    std::wstring EntryKey(const Entry& entry) const;
     void RefreshVisibleCategories();
     bool CategoryMatches(const Entry& entry, const Category& category) const;
 

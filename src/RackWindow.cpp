@@ -166,6 +166,10 @@ bool RackWindow::Init(Plugin* plugin, Graphics* graphics)
     }
     historyDisabled_ = plugin_->HistoryDisabled();
     view_.SetHistoryDisabled(historyDisabled_);
+    envelopeHidden_ = plugin_->config().hideEnvelope;
+    basketHidden_ = plugin_->config().hideBasket;
+    view_.SetEnvelopeHidden(envelopeHidden_);
+    view_.SetBasketHidden(basketHidden_);
     lastCardSize_ = plugin_->config().size;
     cardScaleValue_ = plugin_->config().CardScale();
     cardScaleFrom_ = cardScaleValue_;
@@ -368,6 +372,7 @@ void RackWindow::OnConfigChanged()
         return;
     }
     RefreshHistoryDisabled();
+    RefreshAccessoryVisibility();
     /* 显示方式切到快捷键/常驻时立刻按新模式摆好：
        - 快捷键：先藏起来，等用户按快捷键
        - 常驻：直接展开
@@ -448,6 +453,34 @@ void RackWindow::RefreshHistoryDisabled()
         Reposition();
         Render();
         /* 信封从旧槽位滑到新槽位：和卡片一样由 16 ms 的动画定时器推进。 */
+        SetTimer(hwnd(), kTimerAnim, 16, nullptr);
+    }
+}
+
+/* 设置里的「隐藏信封 / 隐藏置物篮」：变了就同步给 view，重新布局并重绘。
+   和「停用历史记录」一样不需要宿主回调，轮询里跟一下即可。 */
+void RackWindow::RefreshAccessoryVisibility()
+{
+    if (!plugin_) {
+        return;
+    }
+    const bool hideEnvelope = plugin_->config().hideEnvelope;
+    const bool hideBasket = plugin_->config().hideBasket;
+    if (hideEnvelope == envelopeHidden_ && hideBasket == basketHidden_) {
+        return;
+    }
+    envelopeHidden_ = hideEnvelope;
+    basketHidden_ = hideBasket;
+    view_.SetEnvelopeHidden(hideEnvelope);
+    view_.SetBasketHidden(hideBasket);
+    if (!view_.BasketVisible()) {
+        basketHover_ = 0.0f;
+        basketHoverVelocity_ = 0.0f;
+        basketHoverTarget_ = 0.0f;
+    }
+    if (hwnd()) {
+        Reposition();
+        Render();
         SetTimer(hwnd(), kTimerAnim, 16, nullptr);
     }
 }
@@ -1669,6 +1702,7 @@ void RackWindow::Tick()
         return;
     }
     RefreshHistoryDisabled();
+    RefreshAccessoryVisibility();
     plugin_->SyncHostTheme();
     if (menuOpen_) {
         return;
@@ -2451,8 +2485,9 @@ void RackWindow::RemoveItem(int index, bool toBasket)
     if (!plugin_ || index < 0 || index >= static_cast<int>(plugin_->items().size())) {
         return;
     }
-    /* 篮子被「停用历史记录」藏起来时没有可落的地方，卡片改成从绳上掉落。 */
-    if (toBasket && (historyDisabled_ || plugin_->HistoryDisabled())) {
+    /* 篮子被「停用历史记录」或「隐藏置物篮」藏起来时没有可落的地方，卡片改成从绳上掉落。 */
+    if (toBasket && (historyDisabled_ || plugin_->HistoryDisabled() ||
+                     basketHidden_ || plugin_->config().hideBasket)) {
         toBasket = false;
     }
     view_.BeginRemove(index, plugin_->items()[index], toBasket);
