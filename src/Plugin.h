@@ -40,6 +40,8 @@ public:
     /* 仅供 HostSim 预览用的入口：直接挂一张文字/文件卡。 */
     void DebugHangText(const std::wstring& text, bool note);
     void DebugHangFile(const std::wstring& path);
+    /* 仅供 HostSim 预览用的入口：直接打开信封（剪切板）面板。 */
+    void DebugOpenClipboard();
     /* 点击图片卡片的夹子：把图片贴到桌面。 */
     void PinImageFile(const std::wstring& path);
     void PinTextToDesktop(const std::wstring& text);

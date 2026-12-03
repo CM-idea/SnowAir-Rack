@@ -224,6 +224,7 @@ bool ItemStore::Load(std::vector<Item>& items) const
             const std::wstring sourcePath = util::Utf8ToWide(source->text);
             if (!sourcePath.empty()) item.sourcePath = sourcePath;
         }
+        item.animated = util::IsAnimatedImage(item.path);
         /* 文件暂时找不到也保留卡片：宁可显示「无法读取」，
            也不要让它悄悄从绳子上消失（用户会以为记录被清空）。 */
         if (item.path.empty()) item.aspect = 1.1f;

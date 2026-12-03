@@ -26,9 +26,13 @@ bool IsWritableDir(const std::wstring& path);
 bool CopyFileTo(const std::wstring& from, const std::wstring& to);
 bool DeleteFileIfExists(const std::wstring& path);
 bool ReadFileBytes(const std::wstring& path, std::vector<BYTE>& out);
+/* 只读文件开头 maxBytes 字节（去重指纹用，避免为算指纹整读几百 MB 的截图）。 */
+bool ReadFileHead(const std::wstring& path, uint64_t maxBytes, std::vector<BYTE>& out);
 bool WriteFileBytes(const std::wstring& path, const void* data, size_t size);
 
 uint64_t FileWriteTime(const std::wstring& path);
+/* 是否为动图文件（GIF / 动画 WebP / APNG）。只读文件头，不加载像素。 */
+bool IsAnimatedImage(const std::wstring& path);
 /* 文件内容指纹（FNV-1a 64，超过 32MB 只取首尾各 16MB）：
    用来判断「是不是同一个文件」，不依赖路径。 */
 uint64_t FileContentHash(const std::wstring& path);

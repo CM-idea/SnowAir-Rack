@@ -2870,7 +2870,7 @@ void RackView::DrawFlatCard(ID2D1RenderTarget* target, const Item& item,
         D2D1::RectF(header.left, header.top + radius, header.right, header.bottom),
         accentBrush.Get());
     const int count = CardCountFor(item);
-    std::wstring title = card::TypeLabel(item.cardType);
+    std::wstring title = card::TypeLabel(item.cardType, item.animated);
     if (item.cardType == card::Type::File) {
         std::vector<std::wstring> paths = item.paths;
         if (paths.empty() && !item.path.empty()) {

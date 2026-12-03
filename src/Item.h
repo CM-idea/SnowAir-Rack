@@ -26,6 +26,8 @@ struct Item {
     std::wstring noteId;
     std::wstring note;
     int noteColor = 0;
+    /* 动图（GIF / 动画 WebP / APNG）：卡片类型标签显示「动图」/「动图录制」。 */
+    bool animated = false;
     /* 卡片创建时间（毫秒），头部第二行显示月-日 时:分。 */
     long long createdAt = 0;
     /* 每张卡自己的强调色；accentSet=false 时用 cardType 的默认色。 */

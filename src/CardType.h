@@ -360,8 +360,12 @@ inline Type FileType(const std::vector<std::wstring>& paths)
     return Type::File;
 }
 
-inline const wchar_t* TypeLabel(Type type)
+inline const wchar_t* TypeLabel(Type type, bool animated = false)
 {
+    if (animated) {
+        if (type == Type::Recording || type == Type::Video) return L"动图录制";
+        if (type == Type::Image) return L"动图";
+    }
     switch (type) {
     case Type::Text: return L"文本";
     case Type::Link: return L"链接";

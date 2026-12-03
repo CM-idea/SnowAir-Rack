@@ -66,8 +66,11 @@ private:
         int width = 0;
         int height = 0;
         int duration = 0;
+        bool animated = false; /* 动图（GIF / 动画 WebP / APNG） */
         long long createdAt = 0;
         float cardHeight = 0.0f;
+        /* 文本卡高度：先估算，滚动到可见再精测；cardMeasured = true 表示已精测 */
+        bool cardMeasured = false;
     };
 
     struct Brushes {
@@ -109,7 +112,16 @@ private:
     };
 
     /* ---- 数据 ---- */
-    void LoadEntries();
+    void LoadEntries(bool refreshHost = true);
+    /* 轻雪宿主（新版）支持分页：分类/搜索下推到宿主 SQL；滚到底再取下一页。
+       老宿主没有这些导出时自动退回原来的「整份加载 + 本地过滤」。 */
+    bool ApplyHostFilter(bool resetScroll);
+    bool LoadMoreFromHost();
+    int HostFilterKind() const;
+    std::wstring HostFilterTag() const;
+    int hostEntryCount_ = 0;
+    bool hostPagingTried_ = false;
+    bool hostHasMore_ = true;
     /* 去重用的内容键：文本按正文，图片按文件内容指纹，其它按路径。 */
     std::wstring EntryContentKey(const Entry& entry);
     std::unordered_map<std::wstring, uint64_t> contentHashes_;
@@ -117,6 +129,13 @@ private:
     void SaveCategories();
     void RebuildShown();
     void MeasureCards();
+    /* 估算文本卡行数（不建 DWrite layout），和 MeasureVisibleCard 配对：
+       打开面板只估算，滚动到可见再精测。 */
+    int EstimateLines(const std::wstring& text, float width) const;
+    float MeasureVisibleCard(int row);
+    /* 搜索才需要完整正文：打开面板时不逐条取（几万条时那是几十 MB 的 IPC）。 */
+    void EnsureSearchTexts();
+    bool textsLoaded_ = false;
     void Reload(bool resetScroll);
     void ResizeAndMove();
 

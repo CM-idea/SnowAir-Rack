@@ -28,6 +28,58 @@ EntryPathsFn HostEntryPaths()
     return fn;
 }
 
+/* 可选宿主导出：该条目是否为动图。旧宿主没有就按文件头自己判。 */
+using EntryAnimatedFn = int (*)(void* user, int index);
+EntryAnimatedFn HostEntryAnimated()
+{
+    static EntryAnimatedFn fn = []() -> EntryAnimatedFn {
+        HMODULE host = GetModuleHandleW(nullptr);
+        return host ? reinterpret_cast<EntryAnimatedFn>(
+                          GetProcAddress(host, "SnowAirEntryAnimated"))
+                    : nullptr;
+    }();
+    return fn;
+}
+
+/* 可选宿主导出：分类/搜索下推到宿主的 SQLite，滚到底再取下一页。
+   返回值统一是「当前宿主里有多少条」（已加载窗口），老宿主没有就是 nullptr。 */
+using ClipFilterFn = int (*)(void* user, int kind, const wchar_t* tag, const wchar_t* query);
+using ClipLoadMoreFn = int (*)(void* user);
+using ClipHasMoreFn = int (*)(void* user);
+
+ClipFilterFn HostClipFilter()
+{
+    static ClipFilterFn fn = []() -> ClipFilterFn {
+        HMODULE host = GetModuleHandleW(nullptr);
+        return host ? reinterpret_cast<ClipFilterFn>(
+                          GetProcAddress(host, "SnowAirClipboardApplyFilter"))
+                    : nullptr;
+    }();
+    return fn;
+}
+
+ClipLoadMoreFn HostClipLoadMore()
+{
+    static ClipLoadMoreFn fn = []() -> ClipLoadMoreFn {
+        HMODULE host = GetModuleHandleW(nullptr);
+        return host ? reinterpret_cast<ClipLoadMoreFn>(
+                          GetProcAddress(host, "SnowAirClipboardLoadMore"))
+                    : nullptr;
+    }();
+    return fn;
+}
+
+ClipHasMoreFn HostClipHasMore()
+{
+    static ClipHasMoreFn fn = []() -> ClipHasMoreFn {
+        HMODULE host = GetModuleHandleW(nullptr);
+        return host ? reinterpret_cast<ClipHasMoreFn>(
+                          GetProcAddress(host, "SnowAirClipboardHasMore"))
+                    : nullptr;
+    }();
+    return fn;
+}
+
 constexpr float kBubbleW = 380.0f;
 constexpr float kArrowH = 9.0f;
 constexpr float kPad = 12.0f;
@@ -352,15 +404,26 @@ std::wstring ClipboardBubble::EntryContentKey(const Entry& entry)
         if (cached != contentHashes_.end()) {
             return L"i|" + std::to_wstring(cached->second);
         }
-        /* 只在文件不太大时读内容算指纹；超大文件退回路径，避免拖慢面板。 */
-        constexpr uint64_t kMaxHashBytes = 32ull * 1024 * 1024;
-        std::vector<BYTE> bytes;
+        /* 文件指纹：只读头部 64 KB 参与哈希，再混进文件大小。
+         *
+         * 以前整文件读一遍做 FNV：记录一多（几百张 2K/3K 截图）就要在打开面板时
+         * 同步读几百 MB，机械盘 / 网络盘上直接卡到秒级。去重只需要区分「同一张图」，
+         * 图片头 64 KB + 文件大小已经足够 —— 不同截图同时满足这两个条件的概率极低，
+         * 而同内容的两份副本（截图历史 + 剪贴板缓存）一定相同。
+         */
+        constexpr uint64_t kHashProbeBytes = 64ull * 1024ull;
+        std::error_code ec;
+        const uintmax_t fileSize = std::filesystem::file_size(entry.path, ec);
         uint64_t hash = 0;
-        if (util::ReadFileBytes(entry.path, bytes) && !bytes.empty() &&
-            bytes.size() <= kMaxHashBytes) {
-            hash = 1469598103934665603ull; /* FNV-1a 64 */
-            for (BYTE value : bytes) {
-                hash ^= value;
+        if (!ec && fileSize > 0) {
+            std::vector<BYTE> head;
+            if (util::ReadFileHead(entry.path, kHashProbeBytes, head) && !head.empty()) {
+                hash = 1469598103934665603ull; /* FNV-1a 64 */
+                for (BYTE value : head) {
+                    hash ^= value;
+                    hash *= 1099511628211ull;
+                }
+                hash ^= static_cast<uint64_t>(fileSize);
                 hash *= 1099511628211ull;
             }
         }
@@ -376,7 +439,7 @@ std::wstring ClipboardBubble::EntryContentKey(const Entry& entry)
     return L"l|" + entry.label;
 }
 
-void ClipboardBubble::LoadEntries()
+void ClipboardBubble::LoadEntries(bool refreshHost)
 {
     entries_.clear();
     thumbs_.clear();
@@ -384,16 +447,22 @@ void ClipboardBubble::LoadEntries()
         RackLog(L"ClipboardBubble: host has no entry_* API");
         return;
     }
-    host_->entry_refresh(host_->user);
+    if (refreshHost) host_->entry_refresh(host_->user);
     const int count = host_->entry_count(host_->user);
+    hostEntryCount_ = count;
+    if (HostClipFilter()) {
+        hostPagingTried_ = true;
+        if (const ClipHasMoreFn hasMore = HostClipHasMore())
+            hostHasMore_ = hasMore(host_->user) != 0;
+    }
     if (count <= 0) return;
     entries_.reserve(static_cast<size_t>(count));
     std::set<std::wstring> seen;
     /* 缓冲区在循环外复用：逐条新建 32 KB 的 wchar 数组在记录多时纯属浪费。 */
     const EntryPathsFn pathsFn = HostEntryPaths();
+    const EntryAnimatedFn animatedFn = HostEntryAnimated();
     std::vector<wchar_t> paths(kEntryPathsCap, L'\0');
     std::vector<wchar_t> idBuffer(kEntryIdCap, L'\0');
-    std::vector<wchar_t> textBuffer(kSearchTextCap, L'\0');
     for (int i = 0; i < count; ++i) {
         SnowAirEntry raw{};
         if (!host_->entry_get(host_->user, i, &raw)) continue;
@@ -414,27 +483,18 @@ void ClipboardBubble::LoadEntries()
         entry.width = raw.width;
         entry.height = raw.height;
         entry.duration = raw.duration_sec;
+        entry.animated = animatedFn ? (animatedFn(host_->user, i) != 0)
+                                    : util::IsAnimatedImage(entry.path);
         entry.createdAt = raw.created_at;
         entry.time = FormatWhen(raw.created_at);
         entry.tags = SplitLines(raw.tags);
-        /* 卡片上的 label 只有前 240 个字符（宿主截断过），搜索要能命中正文后半段，
-           所以文本条目额外把 id 和完整正文取回来。 */
+        /* 卡片上的 label 只有前 240 个字符（宿主截断过）。完整正文只在搜索时按需取
+           （EnsureSearchTexts）：打开面板时逐条取正文，几万条就是几十 MB 的跨 DLL 拷贝。 */
         if (host_->entry_id) {
             idBuffer[0] = L'\0';
             if (host_->entry_id(host_->user, i, idBuffer.data(),
                                 static_cast<int>(idBuffer.size())) > 0) {
                 entry.id = idBuffer.data();
-            }
-        }
-        if (entry.kind == SNOWAIR_ENTRY_TEXT && !entry.id.empty() && host_->entry_text) {
-            textBuffer[0] = L'\0';
-            const int length = host_->entry_text(host_->user, entry.id.c_str(),
-                                                 textBuffer.data(),
-                                                 static_cast<int>(textBuffer.size()));
-            if (length > 0) {
-                const size_t keep = std::min<size_t>(
-                    static_cast<size_t>(length), textBuffer.size() - 1);
-                entry.text.assign(textBuffer.data(), keep);
             }
         }
         /* 同一个内容只保留最新的一条（列表是新的在前，所以先遇到的留下）。
@@ -446,7 +506,30 @@ void ClipboardBubble::LoadEntries()
         }
         entries_.push_back(std::move(entry));
     }
+    textsLoaded_ = false;
     MeasureCards();
+}
+
+/* 搜索需要完整正文：只在用户真的开始搜索时取一次，之后缓存在 entries_ 里。 */
+void ClipboardBubble::EnsureSearchTexts()
+{
+    if (textsLoaded_ || !host_ || !host_->entry_text) {
+        textsLoaded_ = true;
+        return;
+    }
+    std::vector<wchar_t> textBuffer(kSearchTextCap, L'\0');
+    for (auto& entry : entries_) {
+        if (entry.kind != SNOWAIR_ENTRY_TEXT || entry.id.empty() || !entry.text.empty()) continue;
+        textBuffer[0] = L'\0';
+        const int length = host_->entry_text(host_->user, entry.id.c_str(), textBuffer.data(),
+                                             static_cast<int>(textBuffer.size()));
+        if (length > 0) {
+            const size_t keep = std::min<size_t>(static_cast<size_t>(length),
+                                                 textBuffer.size() - 1);
+            entry.text.assign(textBuffer.data(), keep);
+        }
+    }
+    textsLoaded_ = true;
 }
 
 bool ClipboardBubble::ContainsPoint(POINT screen) const
@@ -728,6 +811,8 @@ void ClipboardBubble::RebuildShown()
 {
     shown_.clear();
     const std::wstring needle = Lower(query_);
+    // 只有真的要搜索时才去取完整正文（打开面板时只带了 240 字 label）
+    if (!needle.empty()) EnsureSearchTexts();
     for (int i = 0; i < static_cast<int>(entries_.size()); ++i) {
         const Entry& entry = entries_[static_cast<size_t>(i)];
         bool match = true;
@@ -758,53 +843,153 @@ void ClipboardBubble::RebuildShown()
     hoveredTag_ = -1;
 }
 
+/* 文本卡按字符宽度粗估行数（不建 DWrite layout）：打开面板时给所有卡一个高度，
+   真正精确测量只做滚动到可见的那几行（见 PaintCards）。 */
+int ClipboardBubble::EstimateLines(const std::wstring& text, float width) const
+{
+    if (text.empty() || width <= 1.0f) return 1;
+    float x = 0.0f;
+    int lines = 1;
+    for (size_t i = 0; i < text.size() && lines < 3; ++i) {
+        const wchar_t ch = text[i];
+        if (ch == L'\r') continue;
+        const bool wide = (ch >= 0x2E80 && ch <= 0x9FFF) || (ch >= 0xA000 && ch <= 0xFFEF);
+        x += wide ? 13.0f * scale_ : 6.5f * scale_;
+        while (x >= width * lines && lines < 3) ++lines;
+    }
+    return lines;
+}
+
 void ClipboardBubble::MeasureCards()
 {
     const float s = scale_;
-    const float textWidth = CardWidth() - 2.0f * kCardPadX * s;
     for (auto& entry : entries_) {
         float contentH = kThumbH * s;
         if (IsSvgEntry(entry)) {
             /* SVG 代码：卡片按图片的缩略图高度排，不再按文字行数撑高。 */
             contentH = kThumbH * s;
         } else if (entry.kind == SNOWAIR_ENTRY_TEXT) {
-            float lineH = 17.0f * s;
-            int lines = 1;
-            if (textFormat_ && graphics_ && graphics_->dwrite() && !entry.label.empty()) {
-                ComPtr<IDWriteTextLayout> layout;
-                if (SUCCEEDED(graphics_->dwrite()->CreateTextLayout(
-                        entry.label.c_str(), static_cast<UINT32>(entry.label.size()),
-                        textFormat_.Get(), std::max(24.0f, textWidth), 3.0f * 20.0f * s,
-                        layout.GetAddressOf())) &&
-                    layout) {
-                    layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-                    UINT32 lineCount = 0;
-                    layout->GetLineMetrics(nullptr, 0, &lineCount);
-                    if (lineCount > 0) {
-                        std::vector<DWRITE_LINE_METRICS> metrics(lineCount);
-                        if (SUCCEEDED(layout->GetLineMetrics(metrics.data(), lineCount,
-                                                             &lineCount)) &&
-                            !metrics.empty()) {
-                            lineH = metrics.front().height;
-                            titleLineHeight_ = lineH;
-                        }
-                        lines = static_cast<int>(std::min<UINT32>(lineCount, 3));
-                    }
-                }
-            }
-            contentH = static_cast<float>(std::max(lines, 1)) * lineH;
+            // 先估算，可见时再精测（entry.cardMeasured）
+            const int lines = EstimateLines(entry.label, TextContentWidth());
+            contentH = static_cast<float>(std::max(lines, 1)) * titleLineHeight_;
         } else if (entry.kind == SNOWAIR_ENTRY_FILES || entry.kind == SNOWAIR_ENTRY_MEDIA) {
             contentH = 40.0f * s;
         }
         const float cardH = (kCardHeaderTop + kCardHeaderH + kCardHeaderGap) * s + contentH +
                             (kCardTagGap + kCardTagH + kCardPadY) * s;
         entry.cardHeight = cardH;
+        entry.cardMeasured = false;
     }
 }
 
-void ClipboardBubble::Reload(bool resetScroll)
+/* 可见行精测：返回该行修正后的卡高，并把后面的行 top 一起平移。 */
+float ClipboardBubble::MeasureVisibleCard(int row)
 {
-    RebuildShown();
+    if (row < 0 || row >= static_cast<int>(shown_.size())) return 0.0f;
+    Entry& entry = entries_[static_cast<size_t>(shown_[static_cast<size_t>(row)])];
+    if (entry.cardMeasured || entry.kind != SNOWAIR_ENTRY_TEXT || IsSvgEntry(entry)) {
+        return rowHeights_[static_cast<size_t>(row)];
+    }
+    const float s = scale_;
+    const float textWidth = TextContentWidth();
+    float contentH = titleLineHeight_;
+    if (textFormat_ && graphics_ && graphics_->dwrite() && !entry.label.empty()) {
+        ComPtr<IDWriteTextLayout> layout;
+        if (SUCCEEDED(graphics_->dwrite()->CreateTextLayout(
+                entry.label.c_str(), static_cast<UINT32>(entry.label.size()),
+                textFormat_.Get(), std::max(24.0f, textWidth), 3.0f * 20.0f * s,
+                layout.GetAddressOf())) &&
+            layout) {
+            layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            UINT32 lineCount = 0;
+            layout->GetLineMetrics(nullptr, 0, &lineCount);
+            if (lineCount > 0) {
+                std::vector<DWRITE_LINE_METRICS> metrics(lineCount);
+                if (SUCCEEDED(layout->GetLineMetrics(metrics.data(), lineCount, &lineCount)) &&
+                    !metrics.empty()) {
+                    titleLineHeight_ = metrics.front().height;
+                    contentH = static_cast<float>(std::min<UINT32>(lineCount, 3)) *
+                               titleLineHeight_;
+                }
+            }
+        }
+    }
+    const float cardH = (kCardHeaderTop + kCardHeaderH + kCardHeaderGap) * s + contentH +
+                        (kCardTagGap + kCardTagH + kCardPadY) * s;
+    entry.cardHeight = cardH;
+    entry.cardMeasured = true;
+    const size_t k = static_cast<size_t>(row);
+    const float delta = cardH - rowHeights_[k];
+    if (std::fabs(delta) > 0.01f) {
+        rowHeights_[k] = cardH;
+        for (size_t n = k + 1; n < rowTops_.size(); ++n) rowTops_[n] += delta;
+        rowsHeight_ = rowTops_.empty() ? 0.0f
+            : rowTops_.back() + rowHeights_.back();
+    }
+    return cardH;
+}
+
+int ClipboardBubble::HostFilterKind() const
+{
+    if (filter_ < 0 || filter_ >= static_cast<int>(visibleCats_.size())) return 0;
+    const auto& category = categories_[static_cast<size_t>(visibleCats_[static_cast<size_t>(filter_)])];
+    switch (category.builtin) {
+    case 1:            /* 截图：历史里的截图，不是剪切板 */
+    case 3: return -1; /* 录屏：历史里的录制 */
+    case 2: return 2;  /* 文字 */
+    case 4: return 3;  /* 图片 */
+    case 5: return 4;  /* 文件 */
+    default: return 0;
+    }
+}
+
+std::wstring ClipboardBubble::HostFilterTag() const
+{
+    if (filter_ < 0 || filter_ >= static_cast<int>(visibleCats_.size())) return {};
+    const auto& category = categories_[static_cast<size_t>(visibleCats_[static_cast<size_t>(filter_)])];
+    return category.builtin >= 0 ? std::wstring{} : category.name;
+}
+
+bool ClipboardBubble::ApplyHostFilter(bool resetScroll)
+{
+    const ClipFilterFn filterFn = HostClipFilter();
+    if (!filterFn || !host_) {
+        Reload(resetScroll);   /* 老宿主：列表已经在内存里，本地过滤即可 */
+        return false;
+    }
+    filterFn(host_->user, HostFilterKind(), HostFilterTag().c_str(), query_.c_str());
+    LoadEntries(false);
+    hostPagingTried_ = true;
+    if (const ClipHasMoreFn hasMore = HostClipHasMore())
+        hostHasMore_ = hasMore(host_->user) != 0;
+    Reload(resetScroll);
+    return true;
+}
+
+bool ClipboardBubble::LoadMoreFromHost()
+{
+    const ClipLoadMoreFn loadMore = HostClipLoadMore();
+    if (!loadMore || !host_ || !hostPagingTried_ || !hostHasMore_) return false;
+    const int before = hostEntryCount_;
+    const int after = loadMore(host_->user);
+    if (after <= before) {
+        hostHasMore_ = false;
+        return false;
+    }
+    const float keepScroll = scrollY_;
+    LoadEntries(false);
+    Reload(false);
+    if (const ClipHasMoreFn hasMore = HostClipHasMore())
+        hostHasMore_ = hasMore(host_->user) != 0;
+    scrollY_ = keepScroll;
+    const float maxScroll = std::max(0.0f, rowsHeight_ - ListViewportHeight());
+    scrollY_ = rack::Clamp(scrollY_, 0.0f, maxScroll);
+    Render();
+    return true;
+}
+
+void ClipboardBubble::Reload(bool resetScroll)
+{    RebuildShown();
     rowTops_.clear();
     rowHeights_.clear();
     float y = 0.0f;
@@ -1743,6 +1928,10 @@ std::wstring ClipboardBubble::TypeTagFor(const Entry& entry) const
     }
     /* 轻雪把 SVG 代码按图片显示，类型标签也跟着用 SVG。 */
     if (IsSvgEntry(entry)) return L"SVG";
+    /* 动图统一按宿主给的标记：录屏导出的动图叫「动图录制」，其余叫「动图」。 */
+    if (entry.animated) {
+        return entry.kind == SNOWAIR_ENTRY_MEDIA ? L"动图录制" : L"动图";
+    }
     switch (entry.kind) {
     case SNOWAIR_ENTRY_TEXT:
         return L"文字";
@@ -2090,9 +2279,12 @@ void ClipboardBubble::PaintCards(ID2D1RenderTarget* target, const Brushes& b)
 {
     const float s = scale_;
     for (int row = 0; row < static_cast<int>(shown_.size()); ++row) {
-        const float top = RowTop(row);
-        const float height = rowHeights_[static_cast<size_t>(row)];
+        float top = RowTop(row);
+        float height = rowHeights_[static_cast<size_t>(row)];
         if (top + height < ListTop() - 4.0f * s || top > height_ - kPad * s) continue;
+        // 可见的文本卡才精测（打开面板时只有估算高度，几万条也不必逐条建 layout）
+        height = MeasureVisibleCard(row);
+        top = RowTop(row);
         const Entry& entry = entries_[static_cast<size_t>(shown_[static_cast<size_t>(row)])];
         const D2D1_RECT_F card =
             D2D1::RectF(kPad * s, top, width_ - kPad * s, top + height);
@@ -2571,11 +2763,15 @@ void ClipboardBubble::Open(int screenX, int screenY, float scale, const Theme& t
 
     width_ = kBubbleW * scale_;
     EnsureFormats(scale_);
-    LoadEntries();
     /* 分类名每次打开都从轻雪的 clipCategories 重读，轻雪里新建/删除的分类不用重启就能跟上；
        顺序/隐藏用插件自己的 rack.categoryPrefs。 */
     LoadCategories();
-    RebuildShown();
+    /* 新宿主支持分页：打开时显式 ApplyFilter，让宿主切到「首屏 1000 + 滚动补页」；
+       老宿主没有导出则退回整份加载（行为同旧版）。 */
+    if (!ApplyHostFilter(false)) {
+        LoadEntries();
+        RebuildShown();
+    }
 
     const int w = static_cast<int>(std::lround(width_));
     MONITORINFO mi{sizeof(MONITORINFO)};
@@ -3273,7 +3469,7 @@ LRESULT ClipboardBubble::HandleMessage(UINT message, WPARAM wParam, LPARAM lPara
             if (length > 0) GetWindowTextW(edit_, text.data(), length + 1);
             text.resize(static_cast<size_t>(length));
             query_ = std::move(text);
-            Reload(true);
+            ApplyHostFilter(true);
         }
         return 0;
     case WM_LBUTTONDBLCLK: {
@@ -3566,8 +3762,7 @@ LRESULT ClipboardBubble::HandleMessage(UINT message, WPARAM wParam, LPARAM lPara
                     filter_ = chip;
                     scrollY_ = 0.0f;
                     ScrollToShowChip(chip);
-                    RebuildShown();
-                    Reload(true);
+                    ApplyHostFilter(true);
                 }
             } else {
                 Render();
@@ -3730,6 +3925,9 @@ LRESULT ClipboardBubble::HandleMessage(UINT message, WPARAM wParam, LPARAM lPara
             scrollY_ -= delta * step;
             const float maxScroll = std::max(0.0f, rowsHeight_ - ListViewportHeight());
             scrollY_ = rack::Clamp(scrollY_, 0.0f, maxScroll);
+            /* 快到底：向宿主再要一页（新版宿主才有分页；老宿主直接返回 false） */
+            if (scrollY_ + ListViewportHeight() + 600.0f * scale_ >= rowsHeight_)
+                LoadMoreFromHost();
         }
         Render();
         return 0;

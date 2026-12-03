@@ -12,23 +12,6 @@
 
 namespace {
 
-const wchar_t* kLabelEnabled = L"启用晾衣架";
-const wchar_t* kDescEnabled = L"截图完成后自动挂到屏幕顶端";
-const wchar_t* kLabelHover = L"悬停展开延迟";
-const wchar_t* kDescHover = L"鼠标触碰细线后等待多久展开（毫秒）";
-const wchar_t* kLabelAutoHide = L"自动收起延迟";
-const wchar_t* kDescAutoHide = L"鼠标离开后等待多久收起（毫秒）";
-const wchar_t* kLabelAutoRetract = L"自动收回";
-const wchar_t* kDescAutoRetract = L"关闭后晾衣架常驻显示，不再自动收起";
-const wchar_t* kLabelMaxMode = L"卡片数量";
-const wchar_t* kDescMaxMode =
-    L"跟随屏幕：按当前显示器能放下的张数保留；不限制：全部保留，放不下的叠在两端";
-const wchar_t* kMaxModeLabels[] = {L"跟随屏幕", L"不限制"};
-const wchar_t* kLabelHideEnvelope = L"隐藏信封";
-const wchar_t* kDescHideEnvelope = L"开启后隐藏右端的信封入口（剪切板面板）";
-const wchar_t* kLabelHideBasket = L"隐藏置物篮";
-const wchar_t* kDescHideBasket = L"开启后隐藏右端的置物篮入口（截图历史）";
-
 /* 便签在轻雪剪切板里的标签，同时也用它把便签和普通文本区分开。 */
 constexpr wchar_t kNoteTag[] = L"便签";
 
@@ -113,6 +96,14 @@ extern "C" __declspec(dllexport) void SnowAirRackDebugHang(int kind, const wchar
     } else {
         Plugin::Instance().DebugHangText(value, kind == 2);
     }
+}
+
+/* HostSim 预览用：直接把信封（剪切板）面板按当前光标位置打开，
+   用来量「记录上万条时晾衣架要多久才能弹出来」。 */
+extern "C" __declspec(dllexport) int SnowAirRackDebugOpenClipboard()
+{
+    Plugin::Instance().DebugOpenClipboard();
+    return 1;
 }
 
 Plugin& Plugin::Instance()
@@ -475,6 +466,7 @@ void Plugin::OnHangEntry(int kind, const std::wstring& label, const std::wstring
     }
     if (item.paths.empty() && !path.empty()) item.paths.push_back(util::FullPath(path));
     item.path = item.paths.empty() ? std::wstring() : item.paths.front();
+    item.animated = util::IsAnimatedImage(item.path);
     if (kind == SNOWAIR_ENTRY_IMAGE) {
         if (item.path.empty()) return;
         item.kind = 0;
@@ -676,6 +668,14 @@ void Plugin::DebugHangText(const std::wstring& text, bool note)
                 std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::system_clock::now().time_since_epoch())
                     .count());
+}
+
+void Plugin::DebugOpenClipboard()
+{
+    if (!initialized_ || !clipboard_) return;
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    OpenClipboard(cursor.x, cursor.y);
 }
 
 void Plugin::DebugHangFile(const std::wstring& path)
@@ -1076,88 +1076,19 @@ void Plugin::OnSettingChanged(const wchar_t* key)
     }
 }
 
+/* 设置项由轻雪渲染（主题、截图自动上绳、快速贴屏上绳、隐藏信封、隐藏置物篮、
+   显示方式、衣架尺寸、卡片数量），插件不再重复声明一份。
+   保留空实现是为了兼容不判空就调用这两个回调的旧宿主。 */
 int Plugin::SettingsCount() const
 {
-    return 7;
+    return 0;
 }
 
 bool Plugin::SettingsGet(int index, SnowAirSettingDesc* out) const
 {
-    if (!out) {
-        return false;
-    }
-    SnowAirSettingDesc desc{};
-    switch (index) {
-    case 0:
-        desc.key = config_keys::kEnabled;
-        desc.label = kLabelEnabled;
-        desc.desc = kDescEnabled;
-        desc.type = SA_SET_BOOL;
-        desc.default_bool = 1;
-        desc.min_value = 0;
-        desc.max_value = 1;
-        break;
-    case 1:
-        desc.key = config_keys::kHoverDelay;
-        desc.label = kLabelHover;
-        desc.desc = kDescHover;
-        desc.type = SA_SET_INT;
-        desc.default_bool = 200;
-        desc.min_value = 0;
-        desc.max_value = 2000;
-        break;
-    case 2:
-        desc.key = config_keys::kAutoHide;
-        desc.label = kLabelAutoHide;
-        desc.desc = kDescAutoHide;
-        desc.type = SA_SET_INT;
-        desc.default_bool = 700;
-        desc.min_value = 0;
-        desc.max_value = 5000;
-        break;
-    case 3:
-        desc.key = config_keys::kMaxMode;
-        desc.label = kLabelMaxMode;
-        desc.desc = kDescMaxMode;
-        desc.type = SA_SET_CHOICE;
-        desc.default_bool = 0; /* 默认跟随屏幕 */
-        desc.min_value = 0;
-        desc.max_value = 1;
-        desc.choice_labels = kMaxModeLabels;
-        desc.choice_count = 2;
-        break;
-    case 4:
-        desc.key = config_keys::kAutoRetract;
-        desc.label = kLabelAutoRetract;
-        desc.desc = kDescAutoRetract;
-        desc.type = SA_SET_BOOL;
-        desc.default_bool = 1;
-        desc.min_value = 0;
-        desc.max_value = 1;
-        break;
-    case 5:
-        desc.key = config_keys::kHideEnvelope;
-        desc.label = kLabelHideEnvelope;
-        desc.desc = kDescHideEnvelope;
-        desc.type = SA_SET_BOOL;
-        desc.default_bool = 0;
-        desc.min_value = 0;
-        desc.max_value = 1;
-        break;
-    case 6:
-        desc.key = config_keys::kHideBasket;
-        desc.label = kLabelHideBasket;
-        desc.desc = kDescHideBasket;
-        desc.type = SA_SET_BOOL;
-        desc.default_bool = 0;
-        desc.min_value = 0;
-        desc.max_value = 1;
-        break;
-    default:
-        return false;
-    }
-    *out = desc;
-    return true;
+    (void)index;
+    (void)out;
+    return false;
 }
 
 void Plugin::PruneRackQuickCache()

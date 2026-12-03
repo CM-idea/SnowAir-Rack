@@ -4,6 +4,8 @@
 
 #include <filesystem>
 #include <system_error>
+#include <cstring>
+#include <cwctype>
 
 #include <shellscalingapi.h>
 #include <cstdarg>
@@ -417,6 +419,31 @@ bool DeleteFileIfExists(const std::wstring& path)
     return GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND;
 }
 
+/* 只读文件开头的一段（去重指纹用）：几百张截图的场景下，整文件读一遍太慢。 */
+bool ReadFileHead(const std::wstring& path, uint64_t maxBytes, std::vector<BYTE>& out)
+{
+    out.clear();
+    if (maxBytes == 0) return false;
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER size{};
+    uint64_t want = maxBytes;
+    if (GetFileSizeEx(file, &size) && size.QuadPart > 0 &&
+        static_cast<uint64_t>(size.QuadPart) < want) {
+        want = static_cast<uint64_t>(size.QuadPart);
+    }
+    out.resize(static_cast<size_t>(want));
+    DWORD read = 0;
+    const bool ok = out.empty() ||
+                    (ReadFile(file, out.data(), static_cast<DWORD>(out.size()), &read, nullptr) &&
+                     read > 0);
+    CloseHandle(file);
+    if (!ok) out.clear();
+    else if (read > 0 && read < out.size()) out.resize(read);
+    return !out.empty();
+}
+
 bool ReadFileBytes(const std::wstring& path, std::vector<BYTE>& out)
 {
     out.clear();
@@ -494,6 +521,64 @@ uint64_t FileWriteTime(const std::wstring& path)
     }
     return (static_cast<uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32) |
            data.ftLastWriteTime.dwLowDateTime;
+}
+
+namespace {
+uint32_t Be32(const BYTE* p)
+{
+    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+uint32_t Le32(const BYTE* p)
+{
+    return (uint32_t)p[3] << 24 | (uint32_t)p[2] << 16 | (uint32_t)p[1] << 8 | p[0];
+}
+}
+
+bool IsAnimatedImage(const std::wstring& path)
+{
+    if (path.empty()) return false;
+    std::wstring ext = std::filesystem::path(path).extension().wstring();
+    for (wchar_t& c : ext) c = static_cast<wchar_t>(towlower(c));
+    std::vector<BYTE> head;
+    if (ext == L".gif") {
+        if (!ReadFileHead(path, 6, head) || head.size() < 6) return false;
+        return std::memcmp(head.data(), "GIF87a", 6) == 0 ||
+               std::memcmp(head.data(), "GIF89a", 6) == 0;
+    }
+    if (ext == L".apng") return true;
+    bool animated = false;
+    if (ext == L".webp") {
+        if (!ReadFileHead(path, 4096, head) || head.size() < 12) return false;
+        if (std::memcmp(head.data(), "RIFF", 4) != 0 ||
+            std::memcmp(head.data() + 8, "WEBP", 4) != 0) return false;
+        size_t off = 12;
+        while (off + 8 <= head.size()) {
+            const BYTE* fourcc = head.data() + off;
+            const uint32_t size = Le32(head.data() + off + 4);
+            if (std::memcmp(fourcc, "ANIM", 4) == 0) { animated = true; break; }
+            if (std::memcmp(fourcc, "VP8X", 4) == 0) {
+                animated = off + 8 < head.size() && (head[off + 8] & 0x02) != 0;
+                break;
+            }
+            if (std::memcmp(fourcc, "VP8 ", 4) == 0 ||
+                std::memcmp(fourcc, "VP8L", 4) == 0) break;
+            off += 8 + static_cast<size_t>(size) + (size & 1);
+        }
+    } else if (ext == L".png") {
+        if (!ReadFileHead(path, 262144, head) || head.size() < 8) return false;
+        static const BYTE kSig[8]{ 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
+        if (std::memcmp(head.data(), kSig, 8) != 0) return false;
+        size_t off = 8;
+        for (int guard = 0; guard < 64 && off + 8 <= head.size(); ++guard) {
+            const uint32_t size = Be32(head.data() + off);
+            const BYTE* type = head.data() + off + 4;
+            if (std::memcmp(type, "acTL", 4) == 0) { animated = true; break; }
+            if (std::memcmp(type, "IDAT", 4) == 0 ||
+                std::memcmp(type, "IEND", 4) == 0) break;
+            off += 8 + static_cast<size_t>(size) + 4;
+        }
+    }
+    return animated;
 }
 
 std::wstring TimestampName()

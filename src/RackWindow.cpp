@@ -2535,7 +2535,7 @@ void RackWindow::EditNote(int index)
     const bool foldersOnly = card::AllPathsAreFolders(filePaths);
     std::wstring title = item.cardType == card::Type::Image
                              ? L"给这张截图写一句用途"
-                             : card::TypeLabel(item.cardType);
+                             : card::TypeLabel(item.cardType, item.animated);
     if (item.cardType == card::Type::File) {
         title = card::FileLabel(filePaths);
     }
