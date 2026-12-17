@@ -573,9 +573,15 @@ bool RackWindow::IsTopBarPoint(POINT screen) const
     if (!GetMonitorInfoW(monitor, &info)) {
         return false;
     }
+    // 顶边热区跟着工作区走：任务栏放在顶部时，工作区上沿在任务栏下方，
+    // 再按 rcMonitor.top 算就会落到任务栏里（点不到，也不该拿任务栏当顶边点击区）。
+    RECT area = info.rcWork;
+    if (area.right <= area.left || area.bottom <= area.top) {
+        area = info.rcMonitor;
+    }
     const LONG band = static_cast<LONG>(std::lround(kTopBarBand * scale_));
-    return screen.y >= info.rcMonitor.top && screen.y < info.rcMonitor.top + band &&
-           screen.x >= info.rcMonitor.left && screen.x < info.rcMonitor.right;
+    return screen.y >= area.top && screen.y < area.top + band &&
+           screen.x >= area.left && screen.x < area.right;
 }
 
 int RackWindow::CardIndexAtScreen(POINT screen) const
@@ -2252,6 +2258,14 @@ bool RackWindow::IsFullscreenOn(HMONITOR monitor) const
     if (MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST) != monitor) {
         return false;
     }
+    // 带标题栏的最大化窗口不算全屏：任务栏放在顶部 / 自动隐藏时，最大化窗口的
+    // GetWindowRect 会覆盖整块屏（含任务栏高度），只按 rcMonitor 判定会把
+    // 晾衣架一直藏在「全屏勿扰」状态里，表现为截图后绳子不出现（议题 #229）。
+    // 与主程序 App.cpp 的 foregroundFullscreen 同一判据：无边框全屏即使最大化也照样算。
+    if (!IsWindowVisible(foreground) || IsIconic(foreground) ||
+        (IsZoomed(foreground) && (GetWindowLongW(foreground, GWL_STYLE) & WS_CAPTION) != 0)) {
+        return false;
+    }
 
     RECT windowRect{};
     RECT monitorRect{};
@@ -3907,5 +3921,3 @@ LRESULT RackWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
     }
     return LayeredWindow::HandleMessage(message, wParam, lParam);
 }
-
-

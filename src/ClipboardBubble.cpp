@@ -80,6 +80,22 @@ ClipHasMoreFn HostClipHasMore()
     return fn;
 }
 
+/* 宿主缓存里的 512px 缩略图（<Cache>\Images\Thumb\<id>.png，和轻雪剪切板面板
+   用的是同一份）。卡片优先加载它，省得每次为小卡片解一张原图；找不到再退回原图。 */
+std::wstring HostCachedThumb(const std::wstring& id)
+{
+    if (id.empty() || id.find_first_of(L"\\/:") != std::wstring::npos) {
+        return {};
+    }
+    const std::wstring root = util::SnowAirCacheRoot();
+    if (root.empty()) {
+        return {};
+    }
+    const std::wstring path = util::JoinPath(
+        util::JoinPath(util::JoinPath(root, L"Images"), L"Thumb"), id + L".png");
+    return util::FileExists(path) ? path : std::wstring{};
+}
+
 constexpr float kBubbleW = 380.0f;
 constexpr float kArrowH = 9.0f;
 constexpr float kPad = 12.0f;
@@ -497,6 +513,13 @@ void ClipboardBubble::LoadEntries(bool refreshHost)
                 entry.id = idBuffer.data();
             }
         }
+        /* 图片记录优先用宿主缓存的小图；宿主没给独立缩略图（或旧版宿主直接
+           把原图路径塞进 thumb）时，按记录 id 找到同一份缩略图缓存。 */
+        if (entry.kind == SNOWAIR_ENTRY_IMAGE &&
+            (entry.thumb.empty() || util::SamePath(entry.thumb, entry.path))) {
+            const std::wstring cached = HostCachedThumb(entry.id);
+            if (!cached.empty()) entry.thumb = cached;
+        }
         /* 同一个内容只保留最新的一条（列表是新的在前，所以先遇到的留下）。
            图片按文件内容识别：同一张图即使存在电脑上不同位置，也只出现一次，
            并且由新记录占据靠前的位置；文本按正文、其它按路径/名称。 */
@@ -811,16 +834,21 @@ void ClipboardBubble::RebuildShown()
 {
     shown_.clear();
     const std::wstring needle = Lower(query_);
+    /* 新宿主把剪切板的关键词筛选（含图片 OCR 文本）下推到了 SQL：
+       匹配依据可能是 ocrText，插件这边拿不到，不能再拿 label / 正文 / 标签二次过滤。 */
+    const bool hostFilteredClipboard = hostPagingTried_ && HostClipFilter() != nullptr;
     // 只有真的要搜索时才去取完整正文（打开面板时只带了 240 字 label）
     if (!needle.empty()) EnsureSearchTexts();
     for (int i = 0; i < static_cast<int>(entries_.size()); ++i) {
         const Entry& entry = entries_[static_cast<size_t>(i)];
+        const bool hostHandled = hostFilteredClipboard &&
+                                 entry.source == SNOWAIR_SOURCE_CLIPBOARD;
         bool match = true;
         if (filter_ >= 0 && filter_ < static_cast<int>(visibleCats_.size())) {
             match = CategoryMatches(entry, categories_[static_cast<size_t>(visibleCats_[static_cast<size_t>(filter_)])]);
         }
         if (!match) continue;
-        if (!needle.empty()) {
+        if (!needle.empty() && !hostHandled) {
             bool hit = Lower(entry.label).find(needle) != std::wstring::npos;
             /* SVG 记录只按类型标签 / 自定义标签命中，代码本体不参与搜索。 */
             if (!hit && !entry.text.empty() && !IsSvgEntry(entry)) {
@@ -2349,7 +2377,12 @@ void ClipboardBubble::PaintCards(ID2D1RenderTarget* target, const Brushes& b)
                 b.fg.Get(), true);
         } else if (entry.kind == SNOWAIR_ENTRY_IMAGE || IsSvgEntry(entry)) {
             const bool svgPreview = IsSvgEntry(entry);
-            const std::wstring thumbPath = entry.thumb.empty() ? entry.path : entry.thumb;
+            std::wstring thumbPath = entry.thumb.empty() ? entry.path : entry.thumb;
+            /* 缩略图缓存被清理或指向已删除文件时，回退到原图（和轻雪剪切板一致）。 */
+            if (!thumbPath.empty() && !util::FileExists(thumbPath) &&
+                !entry.path.empty() && util::FileExists(entry.path)) {
+                thumbPath = entry.path;
+            }
             const D2D1_RECT_F thumbRect = D2D1::RectF(
                 contentLeft, contentTop, contentLeft + kThumbW * s, contentTop + kThumbH * s);
             /* SVG 预览已经裁到墨迹边缘，缩略图里再留一圈，别顶满 96×48。 */
@@ -2766,7 +2799,7 @@ void ClipboardBubble::Open(int screenX, int screenY, float scale, const Theme& t
     /* 分类名每次打开都从轻雪的 clipCategories 重读，轻雪里新建/删除的分类不用重启就能跟上；
        顺序/隐藏用插件自己的 rack.categoryPrefs。 */
     LoadCategories();
-    /* 新宿主支持分页：打开时显式 ApplyFilter，让宿主切到「首屏 1000 + 滚动补页」；
+    /* 新宿主支持分页：打开时显式 ApplyFilter，让宿主切到「首屏 100 + 滚动补页」；
        老宿主没有导出则退回整份加载（行为同旧版）。 */
     if (!ApplyHostFilter(false)) {
         LoadEntries();
