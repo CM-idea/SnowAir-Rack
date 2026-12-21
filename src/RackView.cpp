@@ -1,5 +1,6 @@
 #include "RackView.h"
 #include "NotePalette.h"
+#include "EmbeddedAssets.h"
 #include "Graphics.h"
 #include "Util.h"
 #include <cwctype>
@@ -39,6 +40,19 @@ constexpr float kNominalCardWidth = 150.0f;
 constexpr float kBasketSize = 112.0f;
 constexpr float kBasketHookDrop = 14.0f;
 constexpr float kBasketScale[4] = {1.0f, 1.0f, 1.05f, 1.0f};
+/* 卡片上只显示前几行：剪贴板里的长文本挂到晾衣架后，DrawText 不再每帧
+   对几万字的整段正文重新排版（轻雪剪切板 0.1.35 同款优化）。只影响卡片
+   的可见预览；复制 / 拖拽 / 编辑仍然使用完整正文。 */
+std::wstring CardTextPreview(const std::wstring& text)
+{
+    constexpr size_t kPreviewCap = 320;
+    if (text.size() <= kPreviewCap) {
+        return text;
+    }
+    std::wstring preview(text, 0, kPreviewCap);
+    preview += L"…";
+    return preview;
+}
 /* 轻雪渲染的 SVG 预览缓存是 <id>.svg3.png；这张图已经裁到墨迹边缘，
    卡片里再铺满就会贴边，所以按它识别、单独留一圈白。 */
 bool IsSvgPreviewPath(const std::wstring& path)
@@ -450,32 +464,36 @@ void RackView::LoadAssets(ID2D1RenderTarget* target)
         return;
     }
     assetsAttempted_ = true;
-    const std::wstring dir = util::JoinPath(util::GetDllDir(), L"assets");
-    assetsDir_ = dir;
+    auto loadAsset = [&](const std::wstring& name, float maxDimension, ImageBitmap& out) {
+        const auto asset = embedded_assets::Get(name.c_str());
+        if (!asset.valid()) {
+            RackLog(L"RackView: embedded asset missing: %s", name.c_str());
+            return;
+        }
+        const HRESULT hr = graphics_->images().LoadFromMemory(
+            asset.data, asset.size, maxDimension, target, out);
+        if (FAILED(hr)) {
+            RackLog(L"RackView: embedded asset decode failed (0x%08X): %s",
+                    static_cast<unsigned>(hr), name.c_str());
+        }
+    };
     /* 每张位图按接近实际显示尺寸的两倍解码。让 D2D 在绘制时把 340px 的
        信封缩到 70px，边缘会出现明显的台阶；这里先用 WIC Fant 缩好。 */
     const float assetScale = std::max(1.0f, scale_);
-    graphics_->images().Load(util::JoinPath(dir, L"basket.png"), 224.0f * assetScale,
-                             target, basket_);
+    loadAsset(L"basket.png", 224.0f * assetScale, basket_);
     static const int kBasketFile[4] = {3, 0, 2, 1};  // 银灰, 奶白, 木棉, 深沉
     for (int i = 0; i < 4; ++i) {
-        graphics_->images().Load(
-            util::JoinPath(dir, L"basket_" + std::to_wstring(kBasketFile[i]) + L".png"),
-            224.0f * assetScale, target, basketTheme_[i]);
+        loadAsset(L"basket_" + std::to_wstring(kBasketFile[i]) + L".png",
+                  224.0f * assetScale, basketTheme_[i]);
     }
-    graphics_->images().Load(util::JoinPath(dir, L"envelope_back.png"),
-                             140.0f * assetScale, target, envelope_);
-    graphics_->images().Load(util::JoinPath(dir, L"envelope_front.png"),
-                             140.0f * assetScale, target, envelopeFront_);
-    graphics_->images().Load(util::JoinPath(dir, L"letter.png"), 130.0f * assetScale,
-                             target, letter_);
+    loadAsset(L"envelope_back.png", 140.0f * assetScale, envelope_);
+    loadAsset(L"envelope_front.png", 140.0f * assetScale, envelopeFront_);
+    loadAsset(L"letter.png", 130.0f * assetScale, letter_);
     static const int kStationeryFile[4] = {1, 0, 2, 3};  // 银灰, 奶白, 木棉, 深沉
     for (int i = 0; i < 4; ++i) {
         const std::wstring prefix = L"envelope_" + std::to_wstring(kStationeryFile[i]);
-        graphics_->images().Load(util::JoinPath(dir, prefix + L"_back.png"),
-                                 140.0f * assetScale, target, envelopeThemeBack_[i]);
-        graphics_->images().Load(util::JoinPath(dir, prefix + L"_front.png"),
-                                 140.0f * assetScale, target, envelopeThemeFront_[i]);
+        loadAsset(prefix + L"_back.png", 140.0f * assetScale, envelopeThemeBack_[i]);
+        loadAsset(prefix + L"_front.png", 140.0f * assetScale, envelopeThemeFront_[i]);
     }
     LoadIconFont();
 }
@@ -501,6 +519,7 @@ void RackView::ReleaseCachedImages()
     basketWarpH_ = 0;
     basketWarpAngle_ = 1e9f;
     basketWarpPpd_ = 0.0f;
+    basketWarpScale_ = 0.0f;
     /* 允许下次展开重新走一遍 LoadAssets。 */
     assetsAttempted_ = false;
 }
@@ -509,11 +528,14 @@ void RackView::LoadIconFont()
     if (iconFace_ || !graphics_ || !graphics_->dwrite() || !graphics_->d2d()) {
         return;
     }
-    const std::wstring path =
-        util::JoinPath(util::JoinPath(util::GetDllDir(), L"assets"), L"iconfont.ttf");
+    const auto font = embedded_assets::Get(L"iconfont.ttf");
+    if (!font.valid()) {
+        RackLog(L"RackView: embedded iconfont.ttf missing");
+        return;
+    }
     ComPtr<IDWriteFontFile> file;
-    if (FAILED(graphics_->dwrite()->CreateFontFileReference(
-            path.c_str(), nullptr, file.GetAddressOf())) || !file) {
+    if (FAILED(graphics_->CreateMemoryFontFile(
+            font.data, static_cast<UINT32>(font.size), file.GetAddressOf())) || !file) {
         return;
     }
     IDWriteFontFile* files[] = {file.Get()};
@@ -802,15 +824,17 @@ RackLayout RackView::Layout(const std::vector<Item>& items, float maxWidth, floa
     const float accessoryRightEdge = result.width - kOuterPad * s;
     const bool basketShown = !historyDisabled_ && !basketHidden_;
     const bool envelopeShown = !envelopeHidden_;
-    const float basketCenterX = accessoryRightEdge - 78.0f * s;
-    const float envelopeSlotCenter = accessoryRightEdge - (basketShown ? 196.0f : 78.0f) * s;
+    /* 信封 / 篮子和夹子一样跟着「衣架尺寸」档位缩放（cs = DPI × 卡片档位）：
+       否则大尺寸下只有夹子变大、信封和篮子还是原样，比例会显得头重脚轻。 */
+    const float basketCenterX = accessoryRightEdge - 78.0f * cs;
+    const float envelopeSlotCenter = accessoryRightEdge - (basketShown ? 196.0f : 78.0f) * cs;
     /* 右叠组和可见行让到最靠右的那个可见配件：信封在就让到信封左缘，
        信封不在但篮子在就让到篮子左缘，两个都收起时整行一直用到右端。 */
     const float stackEnvelopeCenter =
         envelopeShown ? envelopeSlotCenter : (basketShown ? basketCenterX : accessoryRightEdge);
     const float stackEnvelopeLeft =
-        envelopeShown ? stackEnvelopeCenter - 35.0f * s
-                      : (basketShown ? basketCenterX - 54.0f * s : accessoryRightEdge);
+        envelopeShown ? stackEnvelopeCenter - 35.0f * cs
+                      : (basketShown ? basketCenterX - 54.0f * cs : accessoryRightEdge);
     const float rightAnchor =
         (envelopeShown || basketShown) ? stackEnvelopeLeft - kOuterPad * s : accessoryRightEdge;
     const float rightBand = capacityWidth + 2.0f * stackStep + 8.0f * s;
@@ -1194,9 +1218,9 @@ RackLayout RackView::Layout(const std::vector<Item>& items, float maxWidth, floa
     result.content =
         D2D1::RectF(0.0f, result.lineY - 2.0f * s, result.width, bottom + 8.0f * s);
     const float accessoriesRight = result.width - kOuterPad * s;
-    const float basketCenter = accessoriesRight - 78.0f * s;
+    const float basketCenter = accessoriesRight - 78.0f * cs;
     const float envelopeTarget =
-        accessoriesRight - (BasketVisible() ? 196.0f : 78.0f) * s;
+        accessoriesRight - (BasketVisible() ? 196.0f : 78.0f) * cs;
     if (!envelopeXPrimed_) {
         envelopeX_ = envelopeTarget;
         envelopeXVelocity_ = 0.0f;
@@ -1215,19 +1239,19 @@ RackLayout RackView::Layout(const std::vector<Item>& items, float maxWidth, floa
     if (!BasketVisible()) {
         basketRect_ = {};
     } else {
-        const float basketTop = ropeYAt(basketCenter) - 14.0f * s;
-        basketRect_ = D2D1::RectF(basketCenter - 54.0f * s, basketTop + 24.0f * s,
-                                  basketCenter + 54.0f * s, basketTop + 112.0f * s);
+        const float basketTop = ropeYAt(basketCenter) - 14.0f * cs;
+        basketRect_ = D2D1::RectF(basketCenter - 54.0f * cs, basketTop + 24.0f * cs,
+                                  basketCenter + 54.0f * cs, basketTop + 112.0f * cs);
     }
     if (!EnvelopeVisible()) {
         envelopeRect_ = {};
     } else {
-        const float envelopeTop = ropeYAt(envelopeCenter) + 8.0f * s;
-        const float envelopeWidth = 70.0f * s;
+        const float envelopeTop = ropeYAt(envelopeCenter) + 8.0f * cs;
+        const float envelopeWidth = 70.0f * cs;
         const float envelopeHeight = envelopeWidth * 376.0f / 340.0f;
         envelopeRect_ = D2D1::RectF(envelopeCenter - envelopeWidth * 0.5f, envelopeTop,
                                     envelopeCenter + envelopeWidth * 0.5f,
-                                    envelopeTop + envelopeHeight + 26.0f * s);
+                                    envelopeTop + envelopeHeight + 26.0f * cs);
     }
     layout_ = result;
     return result;
@@ -1603,6 +1627,9 @@ void RackView::Draw(ID2D1RenderTarget* target, const std::vector<Item>& items,
         if (count <= 0 || boxes.empty()) {
             return;
         }
+        // badgeFormat_ 本来就是按「DPI × 卡片档位」建的字号：胶囊和偏移也同档缩放，
+        // 否则大尺寸下文字会顶出 18px 高的小胶囊，且和信封角标反复清缓存。
+        const float a = s * cardScale_;
         float boxLeft = boxes.front().card.left;
         float boxRight = boxes.front().card.right;
         float boxBottom = boxes.front().card.bottom;
@@ -1611,7 +1638,7 @@ void RackView::Draw(ID2D1RenderTarget* target, const std::vector<Item>& items,
             boxRight = std::max(boxRight, box.card.right);
             boxBottom = std::max(boxBottom, box.card.bottom);
         }
-        DrawCountBadge(target, (boxLeft + boxRight) * 0.5f, boxBottom + 6.0f * s, count, s);
+        DrawCountBadge(target, (boxLeft + boxRight) * 0.5f, boxBottom + 6.0f * a, count, a);
     };
     drawStackBadge(leftStackBoxes_, leftStackCount_);
     drawStackBadge(rightStackBoxes_, rightStackCount_);
@@ -1631,25 +1658,27 @@ float RackView::EnvelopeCenterX() const
     if (envelopeXPrimed_) {
         return envelopeX_;
     }
-    return layout_.width - kOuterPad * scale_ - (BasketVisible() ? 196.0f : 78.0f) * scale_;
+    const float a = scale_ * cardScale_;
+    return layout_.width - kOuterPad * scale_ - (BasketVisible() ? 196.0f : 78.0f) * a;
 }
 D2D1_POINT_2F RackView::EnvelopeBadgeCenter() const
 {
     const float s = scale_;
+    const float a = s * cardScale_;
     const float span = std::max(1.0f, layout_.lineEnd - layout_.lineStart);
     const float envelopeCenter = EnvelopeCenterX();
     const float t = rack::Clamp((envelopeCenter - layout_.lineStart) / span, 0.0f, 1.0f);
     const float ropeY = layout_.lineY + 4.0f * layout_.sag * t * (1.0f - t);
-    const float envelopeBottom = ropeY + 8.0f * s + 70.0f * s * 376.0f / 340.0f;
-    float badgeTop = envelopeBottom + 2.0f * s;
+    const float envelopeBottom = ropeY + 8.0f * a + 70.0f * a * 376.0f / 340.0f;
+    float badgeTop = envelopeBottom + 2.0f * a;
     if (BasketVisible()) {
-        const float basketCenter = layout_.width - kOuterPad * s - 78.0f * s;
+        const float basketCenter = layout_.width - kOuterPad * s - 78.0f * a;
         const float bt = rack::Clamp((basketCenter - layout_.lineStart) / span, 0.0f, 1.0f);
         const float basketBottom =
-            layout_.lineY + 4.0f * layout_.sag * bt * (1.0f - bt) - 14.0f * s + 112.0f * s;
-        badgeTop = std::max(envelopeBottom, basketBottom) + 2.0f * s;
+            layout_.lineY + 4.0f * layout_.sag * bt * (1.0f - bt) - 14.0f * a + 112.0f * a;
+        badgeTop = std::max(envelopeBottom, basketBottom) + 2.0f * a;
     }
-    return D2D1::Point2F(envelopeCenter, badgeTop + 18.0f * s);
+    return D2D1::Point2F(envelopeCenter, badgeTop + 18.0f * a);
 }
 void RackView::BeginArrival(int index)
 {
@@ -1824,9 +1853,10 @@ void RackView::DrawRemoved(ID2D1RenderTarget* target, float s)
         return;
     }
     const uint64_t now = rack::NowMs();
-    const float basketCenterX = layout_.width - kOuterPad * s - 78.0f * s;
-    const float mouthY = basketRect_.top > 0.0f ? basketRect_.top + 8.0f * s
-                                                : layout_.lineY + 40.0f * s;
+    const float a = s * cardScale_;
+    const float basketCenterX = layout_.width - kOuterPad * s - 78.0f * a;
+    const float mouthY = basketRect_.top > 0.0f ? basketRect_.top + 8.0f * a
+                                                : layout_.lineY + 40.0f * a;
     for (auto it = removed_.begin(); it != removed_.end();) {
         const float age = static_cast<float>(now - it->removedMs) / 1000.0f;
         if (!it->toBasket) {
@@ -2150,7 +2180,7 @@ void RotateByD2D(float& x, float& y, float degrees)
 } /* namespace */
 bool RackView::EnsureBasketPixels(int themeIndex, UINT pixelSize)
 {
-    if (!graphics_ || assetsDir_.empty() || pixelSize == 0) {
+    if (!graphics_ || pixelSize == 0) {
         return false;
     }
     if (basketSrcTheme_ == themeIndex && basketSrcPixelSize_ == pixelSize &&
@@ -2159,13 +2189,17 @@ bool RackView::EnsureBasketPixels(int themeIndex, UINT pixelSize)
     }
     static const int kBasketFile[4] = {3, 0, 2, 1};
     const int idx = rack::ClampInt(themeIndex, 0, 3);
-    std::wstring path = util::JoinPath(assetsDir_, L"basket.png");
+    std::wstring name = L"basket.png";
     if (basketTheme_[idx].valid()) {
-        path = util::JoinPath(assetsDir_,
-                              L"basket_" + std::to_wstring(kBasketFile[idx]) + L".png");
+        name = L"basket_" + std::to_wstring(kBasketFile[idx]) + L".png";
+    }
+    const auto asset = embedded_assets::Get(name.c_str());
+    if (!asset.valid()) {
+        return false;
     }
     std::vector<BYTE> pixels;
-    if (FAILED(graphics_->images().LoadPixels(path, pixelSize, pixelSize, pixels)) ||
+    if (FAILED(graphics_->images().LoadPixelsFromMemory(
+            asset.data, asset.size, pixelSize, pixelSize, pixels)) ||
         pixels.empty()) {
         return false;
     }
@@ -2175,6 +2209,7 @@ bool RackView::EnsureBasketPixels(int themeIndex, UINT pixelSize)
     basketSrcTheme_ = themeIndex;
     basketSrcPixelSize_ = pixelSize;
     basketWarpAngle_ = 1e9f; /* 源换了，帧缓存作废 */
+    basketWarpScale_ = 0.0f;
     return true;
 }
 /* 把篮子按角度自己重采样成一张位图：软件光栅对「旋转位图」会整像素吸附，
@@ -2194,7 +2229,7 @@ bool RackView::UpdateBasketWarp(ID2D1RenderTarget* target, int themeIndex, float
         return false;
     }
     if (basketWarpBitmap_ && std::abs(basketWarpAngle_ - angleDeg) < 0.02f &&
-        std::abs(basketWarpPpd_ - ppd) < 0.01f) {
+        std::abs(basketWarpPpd_ - ppd) < 0.01f && std::abs(basketWarpScale_ - s) < 0.001f) {
         return true;
     }
     const float pad = 8.0f * s;
@@ -2265,6 +2300,7 @@ bool RackView::UpdateBasketWarp(ID2D1RenderTarget* target, int themeIndex, float
     }
     basketWarpAngle_ = angleDeg;
     basketWarpPpd_ = ppd;
+    basketWarpScale_ = s;
     return true;
 }
 void RackView::DrawAccessories(ID2D1RenderTarget* target, const Theme& theme, float s,
@@ -2272,6 +2308,8 @@ void RackView::DrawAccessories(ID2D1RenderTarget* target, const Theme& theme, fl
                                int historyCount, int clipboardCount)
 {
     const RackLayout& layout = layout_;
+    /* 信封 / 篮子（含夹子、角标和弹开动画）和卡片同一档缩放。 */
+    const float a = s * cardScale_;
     const float lineSpan = std::max(1.0f, layout.lineEnd - layout.lineStart);
     const float retract =
         (1.0f - rack::Clamp(expandAmount, 0.0f, 1.0f)) *
@@ -2281,15 +2319,15 @@ void RackView::DrawAccessories(ID2D1RenderTarget* target, const Theme& theme, fl
         return layout.lineY + retract + 4.0f * layout.sag * t * (1.0f - t);
     };
     const float accessoriesRight = layout.width - kOuterPad * s;
-    const float basketCenter = accessoriesRight - 78.0f * s;
+    const float basketCenter = accessoriesRight - 78.0f * a;
     const float envelopeCenter = EnvelopeCenterX();
     /* 两个数量角标共用同一条基线，即使信封和篮子的高度不同。 */
     const float envelopeBottom =
-        ropeYAt(envelopeCenter) + 8.0f * s + 70.0f * s * 376.0f / 340.0f;
-    float badgeTop = envelopeBottom + 2.0f * s;
+        ropeYAt(envelopeCenter) + 8.0f * a + 70.0f * a * 376.0f / 340.0f;
+    float badgeTop = envelopeBottom + 2.0f * a;
     if (BasketVisible()) {
-        const float basketBottom = ropeYAt(basketCenter) - 14.0f * s + 112.0f * s;
-        badgeTop = std::max(envelopeBottom, basketBottom) + 2.0f * s;
+        const float basketBottom = ropeYAt(basketCenter) - 14.0f * a + 112.0f * a;
+        badgeTop = std::max(envelopeBottom, basketBottom) + 2.0f * a;
     }
     const int themeIndex = rack::ClampInt(theme.index, 0, 3);
     /* 篮子先画：从「停用历史」恢复时它就在信封现在的位置，让信封从它上面
@@ -2299,9 +2337,9 @@ void RackView::DrawAccessories(ID2D1RenderTarget* target, const Theme& theme, fl
                                    : &basket_;
     if (BasketVisible() && basket && basket->valid()) {
         const float basketHoverAmount = basketHover;
-        const float basketSize = kBasketSize * s * kBasketScale[themeIndex];
-        const float hookDrop = kBasketHookDrop * s * kBasketScale[themeIndex];
-        const float themeDrop = themeIndex == 1 ? 2.0f * s : 0.0f;
+        const float basketSize = kBasketSize * a * kBasketScale[themeIndex];
+        const float hookDrop = kBasketHookDrop * a * kBasketScale[themeIndex];
+        const float themeDrop = themeIndex == 1 ? 2.0f * a : 0.0f;
         const float pivotY = ropeYAt(basketCenter);
         const float angle = -2.0f * basketHoverAmount;
         /* 有角度时用 CPU 重采样好的位图贴上去：软件光栅自己转位图会按整像素
@@ -2312,9 +2350,9 @@ void RackView::DrawAccessories(ID2D1RenderTarget* target, const Theme& theme, fl
                               : 1.0f;
         bool warped = false;
         if (std::abs(angle) > 0.001f &&
-            UpdateBasketWarp(target, themeIndex, angle, s, ppd)) {
-            const float pad = 8.0f * s;
-            const float padTop = 18.0f * s;
+            UpdateBasketWarp(target, themeIndex, angle, a, ppd)) {
+            const float pad = 8.0f * a;
+            const float padTop = 18.0f * a;
             const float canvasW = basketSize + pad * 2.0f;
             const float canvasH = padTop - hookDrop + basketSize + pad;
             const D2D1_RECT_F dest = D2D1::RectF(
@@ -2335,7 +2373,7 @@ void RackView::DrawAccessories(ID2D1RenderTarget* target, const Theme& theme, fl
                                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
             target->SetTransform(D2D1::Matrix3x2F::Identity());
         }
-        DrawCountBadge(target, basketCenter, badgeTop, historyCount, s);
+        DrawCountBadge(target, basketCenter, badgeTop, historyCount, a);
     }
     const ImageBitmap* envelopeBack = envelopeThemeBack_[themeIndex].valid()
                                           ? &envelopeThemeBack_[themeIndex]
@@ -2344,9 +2382,9 @@ void RackView::DrawAccessories(ID2D1RenderTarget* target, const Theme& theme, fl
                                            ? &envelopeThemeFront_[themeIndex]
                                            : &envelopeFront_;
     if (envelopeBack && envelopeBack->valid() && EnvelopeVisible()) {
-        const float envelopeWidth = 70.0f * s;
+        const float envelopeWidth = 70.0f * a;
         const float envelopeHeight = envelopeWidth * 376.0f / 340.0f;
-        const float top = ropeYAt(envelopeCenter) + 8.0f * s;
+        const float top = ropeYAt(envelopeCenter) + 8.0f * a;
         const D2D1_RECT_F dest =
             D2D1::RectF(envelopeCenter - envelopeWidth * 0.5f, top,
                         envelopeCenter + envelopeWidth * 0.5f, top + envelopeHeight);
@@ -2355,7 +2393,7 @@ void RackView::DrawAccessories(ID2D1RenderTarget* target, const Theme& theme, fl
            所以单独的「信纸」图层只给旧版素材兜底。 */
         target->DrawBitmap(envelopeBack->bitmap.Get(), dest, 1.0f,
                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-        const float envelopeClipScale = s * cardScale_;
+        const float envelopeClipScale = a;
         DrawClipAt(target, envelopeCenter,
                    ropeYAt(envelopeCenter) -
                        24.0f * envelopeClipScale * kClipSlotRatio,
@@ -2377,7 +2415,7 @@ void RackView::DrawAccessories(ID2D1RenderTarget* target, const Theme& theme, fl
                                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
         }
         // 信封打开的是「截图历史 + 剪切板」合并列表，角标也要算总数，不能只数剪切板
-        DrawCountBadge(target, envelopeCenter, badgeTop, clipboardCount + historyCount, s);
+        DrawCountBadge(target, envelopeCenter, badgeTop, clipboardCount + historyCount, a);
     }
 }
 void RackView::DrawCountBadge(ID2D1RenderTarget* target, float centerX, float top, int count,
@@ -2981,7 +3019,8 @@ void RackView::DrawFlatCard(ID2D1RenderTarget* target, const Item& item,
         ID2D1Brush* textBrush =
             (item.cardType == card::Type::Link && hotLink) ? accentBrush.Get()
                                                            : bodyBrush.Get();
-        target->DrawText(item.note.c_str(), static_cast<UINT32>(item.note.size()),
+        const std::wstring preview = CardTextPreview(item.note);
+        target->DrawText(preview.c_str(), static_cast<UINT32>(preview.size()),
                          cardBodyFormat_.Get(), textRect, textBrush,
                          D2D1_DRAW_TEXT_OPTIONS_CLIP);
     } else {
@@ -3114,7 +3153,8 @@ void RackView::DrawPaperCard(ID2D1RenderTarget* target, const Item& item,
     target->PushAxisAlignedClip(
         D2D1::RectF(rect.left + 2.0f * u, header.bottom, rect.right - 2.0f * u, rect.bottom),
         D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    target->DrawText(item.note.c_str(), static_cast<UINT32>(item.note.size()),
+    const std::wstring paperPreview = CardTextPreview(item.note);
+    target->DrawText(paperPreview.c_str(), static_cast<UINT32>(paperPreview.size()),
                      cardBodyFormat_.Get(),
                      D2D1::RectF(rect.left + 11.0f * u, header.bottom + 8.0f * u,
                                  rect.right - 11.0f * u, rect.bottom - 10.0f * u),
@@ -3237,7 +3277,8 @@ void RackView::DrawCard(ID2D1RenderTarget* target, const Item& item, const CardB
             ComPtr<ID2D1SolidColorBrush> ink;
             if (SUCCEEDED(target->CreateSolidColorBrush(NotePaperInk(),
                                                         ink.GetAddressOf()))) {
-                target->DrawText(item.note.c_str(), static_cast<UINT32>(item.note.size()),
+                const std::wstring preview = CardTextPreview(item.note);
+                target->DrawText(preview.c_str(), static_cast<UINT32>(preview.size()),
                                  noteFormat_.Get(), textRect, ink.Get(),
                                  D2D1_DRAW_TEXT_OPTIONS_CLIP);
             }

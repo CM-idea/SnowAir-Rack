@@ -67,6 +67,29 @@ private:
         int height = 0;
         int duration = 0;
         bool animated = false; /* 动图（GIF / 动画 WebP / APNG） */
+        /* 剪贴板同一次复制里同时带文字和图片（轻雪的「图文合一」记录）：
+           宿主把图片存成 <id>.png / <id>.pN.png；这里只记录附图，正文仍是 label。
+           卡片按「左图右文」画成一张双卡片。 */
+        struct AttachedImage {
+            std::wstring path;
+            int width = 0;
+            int height = 0;
+        };
+        std::vector<AttachedImage> attached;
+        /* 纯色值 / 链接文字：卡片按轻雪剪切板的样式单独画（色块 + HEX/RGB）。 */
+        bool isColor = false;
+        uint32_t colorRgb = 0;
+        bool colorRgbFirst = false;
+        bool isLink = false;
+        /* 轻雪剪切板的收藏 / 置顶状态（SnowAirEntryFlags 可选导出）。 */
+        bool favorite = false;
+        bool pinned = false;
+        /* 录屏 / 视频文件：卡片给封面（或视频占位图）+ 播放标志 + 时长/分辨率。 */
+        bool isVideo = false;
+        std::wstring videoMeta;
+        /* 当前 scale 下附图列的像素宽 / 高（MeasureCards 时算，绘制与精测共用）。 */
+        float attachedColW = 0.0f;
+        float attachedColH = 0.0f;
         long long createdAt = 0;
         float cardHeight = 0.0f;
         /* 文本卡高度：先估算，滚动到可见再精测；cardMeasured = true 表示已精测 */
@@ -156,9 +179,12 @@ private:
     int HitPlus(float x, float y) const;
     int HitAction(float x, float y, int row) const;
     int HitTagChip(float x, float y, int row) const;
+    int HitPin(float x, float y, int row) const;
+    D2D1_RECT_F PinRect(int row) const;
     /* 1 = 取消, 2 = 确定, 3 = 删除, 4 = 添加标签; 0 = 未命中任何弹窗按钮. */
     int HitModalButton(float x, float y) const;
-    std::wstring TypeTagFor(const Entry& entry) const;
+    /* 与轻雪剪切板一致：一条内容可以有两枚类型标签（例：图文卡 = 图片 + 文字）。 */
+    std::vector<std::wstring> TypeTagsFor(const Entry& entry) const;
     bool IsSvgEntry(const Entry& entry) const;
 
     /* ---- 绘制 ---- */
@@ -292,6 +318,8 @@ private:
     int hoveredChip_ = -1;
     int hoveredTag_ = -1;
     bool hoveredPlus_ = false;
+    bool hoveredPin_ = false;
+    bool hoveredTagBar_ = false;
     bool hoveredGear_ = false;
     int hoveredModalButton_ = 0;
     std::wstring tooltipText_;
@@ -311,8 +339,18 @@ private:
     /* 分类设置 */
     struct Category {
         std::wstring name;
-        int builtin = -1; /* 0..5 fixed chips, -1 = custom */
+        /* 轻雪 ClipboardCategory 的内置编号：0 全部 / 1 截图 / 2 文字 / 3 图片 /
+           4 文件 / 5 录屏 / 6 其他 / 7 贴图 / 8 收藏 / 9 色值 / 10 链接；-1 = 自定义。 */
+        int builtin = -1;
         bool hidden = false;
+        /* 轻雪 clipCategories.looks 里的分类外观：emoji 图标 / 是否显示文字。 */
+        std::wstring icon;
+        bool showTitle = true;
+        std::wstring ChipLabel() const
+        {
+            if (icon.empty()) return name;
+            return showTitle ? icon + L" " + name : icon;
+        }
     };
     std::vector<Category> categories_;
     std::vector<int> visibleCats_;
@@ -344,6 +382,7 @@ private:
     void PaintCategoryManager(ID2D1RenderTarget* target, const Brushes& b);
     D2D1_RECT_F ManagerCardRect(bool hidden) const;
     D2D1_RECT_F ManagerRowRect(int index) const;
+    float ManagerChipWidth(const Category& category) const;
     int ManagerRowAt(float x, float y) const;
     int ManagerDropAt(float x, float y, bool* after) const;
     bool CategoryHasItems(int index) const;
@@ -352,6 +391,18 @@ private:
 
     /* 分类编辑 */
     bool categoryEditorOpen_ = false;
+    /* 编辑中的分类外观（确定后写进 clipCategories.looks）。 */
+    std::wstring categoryEditorIcon_;
+    bool categoryEditorHideTitle_ = false;
+    bool categoryEmojiOpen_ = false;
+    float categoryEmojiScroll_ = 0.0f;
+    D2D1_RECT_F CategoryEditorCardRect() const;
+    D2D1_RECT_F CategoryIconChoiceRect(int index) const;
+    D2D1_RECT_F CategoryHideTitleRect() const;
+    D2D1_RECT_F CategoryIconButtonRect() const;
+    D2D1_RECT_F CategoryNameFieldRect() const;
+    D2D1_RECT_F CategoryEmojiPanelRect() const;
+    float CategoryEmojiMaxScroll() const;
 
     std::unordered_map<std::wstring, ImageBitmap> thumbs_;
     float titleLineHeight_ = 18.0f;
@@ -359,7 +410,12 @@ private:
     ComPtr<IDWriteTextFormat> titleFormat_;
     ComPtr<IDWriteTextFormat> textFormat_;
     ComPtr<IDWriteTextFormat> smallFormat_;
+    /* 视频缩略图右下角的时长胶囊：居中对齐，和普通小字（smallFormat_ 左对齐）区分开。 */
+    ComPtr<IDWriteTextFormat> durationFormat_;
+    /* 确认弹窗的正文：正常字号并允许换行，不用底部标签那种 10px 小字。 */
+    ComPtr<IDWriteTextFormat> modalBodyFormat_;
     ComPtr<IDWriteTextFormat> chipFormat_;
+    ComPtr<IDWriteTextFormat> emojiFormat_;
     ComPtr<IDWriteTextFormat> metaFormat_;
     ComPtr<IDWriteTextFormat> tagFormat_;
     ComPtr<IDWriteTextFormat> buttonFormat_;
@@ -367,6 +423,8 @@ private:
     ComPtr<IDWriteTextFormat> bigHintFormat_;
     float formatScale_ = 0.0f;
     void EnsureFormats(float scale);
+    /* 标签/分类胶囊的文本宽度缓存：同一串文字不再每帧新建 DWrite layout。 */
+    mutable std::unordered_map<std::wstring, float> textWidthCache_;
 
     static HHOOK mouseHook_;
     static ClipboardBubble* hookOwner_;
@@ -383,6 +441,11 @@ private:
     ComPtr<ID2D1PathGeometry> iconText_;
     ComPtr<ID2D1PathGeometry> iconImage_;
     ComPtr<ID2D1PathGeometry> iconFiles_;
+    ComPtr<ID2D1PathGeometry> iconVideo_;
     ComPtr<ID2D1PathGeometry> iconGear_;
     ComPtr<ID2D1PathGeometry> iconDrag_;
+    ComPtr<ID2D1PathGeometry> iconStar_;
+    ComPtr<ID2D1PathGeometry> iconFavorite_;
+    ComPtr<ID2D1PathGeometry> iconPinTop_;
+    ComPtr<ID2D1PathGeometry> iconForbid_;
 };

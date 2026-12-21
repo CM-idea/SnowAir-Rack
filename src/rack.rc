@@ -2,9 +2,35 @@
 
 101 ICON "res\\rack.ico"
 
+/* All runtime images and the icon font live inside rack.dll (RCDATA 1001..1023).
+   Keep IDs in sync with src/EmbeddedAssets.cpp and the host theme preview loader. */
+1001 RCDATA "..\\assets\\basket.png"
+1002 RCDATA "..\\assets\\basket_0.png"
+1003 RCDATA "..\\assets\\basket_1.png"
+1004 RCDATA "..\\assets\\basket_2.png"
+1005 RCDATA "..\\assets\\basket_3.png"
+1006 RCDATA "..\\assets\\envelope.png"
+1007 RCDATA "..\\assets\\envelope_0_back.png"
+1008 RCDATA "..\\assets\\envelope_0_front.png"
+1009 RCDATA "..\\assets\\envelope_1_back.png"
+1010 RCDATA "..\\assets\\envelope_1_front.png"
+1011 RCDATA "..\\assets\\envelope_2_back.png"
+1012 RCDATA "..\\assets\\envelope_2_front.png"
+1013 RCDATA "..\\assets\\envelope_3_back.png"
+1014 RCDATA "..\\assets\\envelope_3_front.png"
+1015 RCDATA "..\\assets\\envelope_back.png"
+1016 RCDATA "..\\assets\\envelope_front.png"
+1017 RCDATA "..\\assets\\iconfont.ttf"
+1018 RCDATA "..\\assets\\letter.png"
+1019 RCDATA "..\\assets\\NOTICE.txt"
+1020 RCDATA "..\\assets\\theme_0.png"
+1021 RCDATA "..\\assets\\theme_1.png"
+1022 RCDATA "..\\assets\\theme_2.png"
+1023 RCDATA "..\\assets\\theme_3.png"
+
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,1,15,0
- PRODUCTVERSION 0,1,15,0
+ FILEVERSION 0,1,16,0
+ PRODUCTVERSION 0,1,16,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -17,11 +43,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "SnowAir"
             VALUE "FileDescription", "SnowAir Rack plugin"
-            VALUE "FileVersion", "0.1.15.0"
+            VALUE "FileVersion", "0.1.16.0"
             VALUE "InternalName", "rack"
             VALUE "OriginalFilename", "rack.dll"
             VALUE "ProductName", "SnowAir-Rack"
-            VALUE "ProductVersion", "0.1.15.0"
+            VALUE "ProductVersion", "0.1.16.0"
         END
     END
     BLOCK "VarFileInfo"

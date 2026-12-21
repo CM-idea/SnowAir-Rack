@@ -30,6 +30,34 @@ constexpr UINT kMsgColorWheel = WM_APP + 3;
 constexpr UINT kMsgRackRightClick = WM_APP + 4;
 constexpr UINT kMsgRackScroll = WM_APP + 5;
 
+/* Monitors sorted left-to-right, top-to-bottom. The host settings page uses the same
+   ordering for "Screen N", so rack.display_screen indexes must agree on both sides. */
+std::vector<HMONITOR> SortedMonitorHandles()
+{
+    struct Entry { HMONITOR handle; RECT rect; };
+    std::vector<Entry> entries;
+    EnumDisplayMonitors(nullptr, nullptr,
+        [](HMONITOR monitor, HDC, LPRECT, LPARAM lParam) -> BOOL {
+            auto* list = reinterpret_cast<std::vector<Entry>*>(lParam);
+            MONITORINFO info{};
+            info.cbSize = sizeof(info);
+            if (GetMonitorInfoW(monitor, &info)) {
+                list->push_back({ monitor, info.rcMonitor });
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&entries));
+    std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
+        if (a.rect.left != b.rect.left) return a.rect.left < b.rect.left;
+        if (a.rect.top != b.rect.top) return a.rect.top < b.rect.top;
+        if (a.rect.right != b.rect.right) return a.rect.right < b.rect.right;
+        return a.rect.bottom < b.rect.bottom;
+    });
+    std::vector<HMONITOR> out;
+    out.reserve(entries.size());
+    for (const auto& entry : entries) out.push_back(entry.handle);
+    return out;
+}
+
 bool CanPinItem(const Item& item)
 {
     if (item.kind == 0) return !item.path.empty();
@@ -191,7 +219,10 @@ bool RackWindow::Init(Plugin* plugin, Graphics* graphics)
     if (!Create(graphics, util::GetDllModule(), L"SnowAirRackWindow", L"SnowAir Rack")) {
         return false;
     }
-    monitor_ = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    monitor_ = TargetMonitor();
+    if (!monitor_) {
+        monitor_ = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    }
     workArea_ = MonitorWorkArea(monitor_);
     scale_ = util::ScaleForMonitor(monitor_);
     SetDpiScale(scale_);
@@ -286,7 +317,7 @@ void RackWindow::OnItemsChanged(bool added, int addedId)
     hideWhenRemovalsDone_ = false;
 
     if (!monitor_) {
-        monitor_ = CursorMonitor();
+        monitor_ = TargetMonitor();
     }
     /* 新卡片按 id 找位置：自定义卡排在吸附组后面，items.back() 不一定是新卡。 */
     int arrivalIndex = -1;
@@ -409,8 +440,12 @@ void RackWindow::OnConfigChanged()
         needsLayout_ = true;
         if (hwnd()) SetTimer(hwnd(), kTimerAnim, 16, nullptr);
     }
-    if (!monitor_) {
-        monitor_ = CursorMonitor();
+    /* Display position: fixed screen (>= 0) wins over the current monitor. In
+       follow-mouse mode a collapsed rack also snaps to the cursor screen at once. */
+    if (!monitor_ || plugin_->config().displayScreen >= 0 || expand_ < 0.01f) {
+        if (HMONITOR target = TargetMonitor()) {
+            monitor_ = target;
+        }
     }
     PositionForMonitor(monitor_);
     /* 尺寸档位从「小」变「大」时窗口和分层表面都要长大；强制丢掉旧的
@@ -1603,7 +1638,7 @@ void RackWindow::Reposition()
         return;
     }
     if (!monitor_) {
-        monitor_ = CursorMonitor();
+        monitor_ = TargetMonitor();
     }
     const RECT work = MonitorWorkArea(monitor_);
     if (work.right <= work.left || work.bottom <= work.top) {
@@ -1683,7 +1718,7 @@ void RackWindow::EnsureVisible()
     }
     if (!visible()) {
         if (!monitor_) {
-            monitor_ = CursorMonitor();
+            monitor_ = TargetMonitor();
         }
         Reposition();
         Render();
@@ -1824,12 +1859,16 @@ void RackWindow::Tick()
                                  static_cast<SIZE_T>(-1));
     }
 
-    const HMONITOR cursorMonitor = CursorMonitor();
-    if (cursorMonitor && cursorMonitor != monitor_ && !mouseDown_ && !dragStarted_ &&
-        expand_ < 0.01f && !preview_.showing()) {
-        monitor_ = cursorMonitor;
-        PositionForMonitor(monitor_);
-        EnsureVisible();
+    /* Follow mouse (default): while collapsed, move the rack to the screen that
+       currently hosts the pointer. A fixed display position never follows the cursor. */
+    if (plugin_->config().displayScreen < 0) {
+        const HMONITOR cursorMonitor = CursorMonitor();
+        if (cursorMonitor && cursorMonitor != monitor_ && !mouseDown_ && !dragStarted_ &&
+            expand_ < 0.01f && !preview_.showing()) {
+            monitor_ = cursorMonitor;
+            PositionForMonitor(monitor_);
+            EnsureVisible();
+        }
     }
 
     if (hiddenForFullscreen_) {
@@ -2217,6 +2256,27 @@ HMONITOR RackWindow::CursorMonitor() const
     POINT point{};
     GetCursorPos(&point);
     return MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+}
+
+/* Configured display position: -1 follows the cursor; 0..N-1 pins to a specific
+   monitor. If the chosen monitor disappeared, fall back to primary. */
+HMONITOR RackWindow::TargetMonitor() const
+{
+    if (!plugin_) {
+        return CursorMonitor();
+    }
+    const int fixedScreen = plugin_->config().displayScreen;
+    if (fixedScreen < 0) {
+        return CursorMonitor();
+    }
+    const std::vector<HMONITOR> monitors = SortedMonitorHandles();
+    if (fixedScreen < static_cast<int>(monitors.size())) {
+        return monitors[static_cast<size_t>(fixedScreen)];
+    }
+    if (HMONITOR primary = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY)) {
+        return primary;
+    }
+    return CursorMonitor();
 }
 
 RECT RackWindow::MonitorWorkArea(HMONITOR monitor) const
@@ -3890,7 +3950,7 @@ LRESULT RackWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
     }
 
     case WM_DISPLAYCHANGE:
-        monitor_ = CursorMonitor();
+        monitor_ = TargetMonitor();
         PositionForMonitor(monitor_);
         EnsureVisible();
         Render();
@@ -3904,7 +3964,7 @@ LRESULT RackWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
             Render();
         } else if (plugin_) {
             plugin_->RefreshTheme();
-            PositionForMonitor(monitor_ ? monitor_ : CursorMonitor());
+            PositionForMonitor(monitor_ ? monitor_ : TargetMonitor());
             Render();
         }
         return 0;

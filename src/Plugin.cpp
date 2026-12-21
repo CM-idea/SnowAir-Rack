@@ -154,6 +154,23 @@ bool Plugin::Init(const SnowAirHost* host)
         return false;
     }
 
+    // 0.1.16 起所有图片和图标字体都编在 rack.dll 的资源里，不再需要旧版安装的
+    // assets 目录。升级后在这里清掉旧散文件；此时旧进程已经退出，不会再有文件映射。
+    {
+        std::error_code legacyEc;
+        const auto legacyAssets = std::filesystem::path(util::GetDllDir()) / L"assets";
+        if (std::filesystem::is_directory(legacyAssets, legacyEc)) {
+            std::filesystem::remove_all(legacyAssets, legacyEc);
+            if (legacyEc) {
+                RackLog(L"legacy assets cleanup failed (%lu): %s",
+                        legacyEc.value(), legacyAssets.c_str());
+            }
+            else {
+                RackLog(L"removed legacy loose assets directory");
+            }
+        }
+    }
+
     notes_.Load();
     config_.Load(host_, host_->user);
     theme_.Load(host_, host_->user);
@@ -1634,4 +1651,3 @@ extern "C" SNOWAIR_PLUGIN_EXPORT const SnowAirPlugin* SnowAirPluginEntry(void)
 {
     return &kDescriptor;
 }
-

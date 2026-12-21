@@ -165,6 +165,7 @@ private:
     bool IsFullscreenOn(HMONITOR monitor) const;
     RECT MonitorWorkArea(HMONITOR monitor) const;
     HMONITOR CursorMonitor() const;
+    HMONITOR TargetMonitor() const;
     D2D1_RECT_F CardScreenRect(int index) const;
 
     Plugin* plugin_ = nullptr;

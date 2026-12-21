@@ -29,11 +29,13 @@ void RackConfig::Load(const SnowAirHost* host, void* user)
         size = host->config_get_int(user, config_keys::kSize, 1);
         autoHideMs = host->config_get_int(user, config_keys::kAutoHide, 500);
         maxMode = host->config_get_int(user, config_keys::kMaxMode, 0);
+        displayScreen = host->config_get_int(user, config_keys::kDisplayScreen, -1);
     }
     hoverDelayMs = rack::ClampInt(hoverDelayMs, 0, 2000);
     autoHideMs = rack::ClampInt(autoHideMs, 0, 5000);
     maxMode = rack::ClampInt(maxMode, 0, 1);
     size = rack::ClampInt(size, 0, 2);
+    if (displayScreen < 0) displayScreen = -1;
 }
 
 float RackConfig::CardScale() const

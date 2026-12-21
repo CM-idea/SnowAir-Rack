@@ -308,7 +308,6 @@ private:
     bool EnsureBasketPixels(int themeIndex, UINT pixelSize);
     bool UpdateBasketWarp(ID2D1RenderTarget* target, int themeIndex, float angleDeg, float s,
                           float ppd);
-    std::wstring assetsDir_;
     std::vector<BYTE> basketSrcPixels_;
     UINT basketSrcW_ = 0;
     UINT basketSrcH_ = 0;
@@ -320,6 +319,8 @@ private:
     UINT basketWarpH_ = 0;
     float basketWarpAngle_ = 1e9f;
     float basketWarpPpd_ = 0.0f;
+    /* 重采样缓存还和「衣架尺寸」有关：cardScale 变化时篮子像素尺寸跟着变，旧缓存不能复用。 */
+    float basketWarpScale_ = 0.0f;
     ImageBitmap envelope_;
     ImageBitmap envelopeFront_;
     ImageBitmap letter_;
