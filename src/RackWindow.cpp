@@ -603,6 +603,12 @@ bool RackWindow::IsTopBarPoint(POINT screen) const
         return false;
     }
     const HMONITOR monitor = MonitorFromPoint(screen, MONITOR_DEFAULTTONEAREST);
+    /* 顶边热区只属于晾衣架自己所在的那块屏。钩子是全局的，跨屏顶部点击
+       不能触发本屏的收起或手动隐藏。 */
+    const HMONITOR rackMonitor = MonitorFromWindow(hwnd(), MONITOR_DEFAULTTONEAREST);
+    if (monitor != rackMonitor) {
+        return false;
+    }
     MONITORINFO info{};
     info.cbSize = sizeof(info);
     if (!GetMonitorInfoW(monitor, &info)) {
@@ -2875,15 +2881,18 @@ void RackWindow::ShowBatchMenu(int index, POINT screen)
 void RackWindow::ShowGeneralMenu(POINT screen)
 {
     std::vector<MenuItem> items;
-    MenuItem toggle;
-    toggle.kind = MenuItem::Kind::Action;
-    toggle.label = expanded() ? L"收起晾衣架" : L"展开晾衣架";
-    toggle.id = kMenuCollapse;
-    items.push_back(std::move(toggle));
+    /* 常驻显示只能由热键开关收起/展开，菜单不再提供收起入口。 */
+    if (!plugin_ || plugin_->config().displayMode != kDisplayAlways) {
+        MenuItem toggle;
+        toggle.kind = MenuItem::Kind::Action;
+        toggle.label = expanded() ? L"收起晾衣架" : L"展开晾衣架";
+        toggle.id = kMenuCollapse;
+        items.push_back(std::move(toggle));
 
-    MenuItem separator;
-    separator.kind = MenuItem::Kind::Separator;
-    items.push_back(std::move(separator));
+        MenuItem separator;
+        separator.kind = MenuItem::Kind::Separator;
+        items.push_back(std::move(separator));
+    }
 
     MenuItem settings;
     settings.kind = MenuItem::Kind::Action;
@@ -3265,10 +3274,14 @@ LRESULT RackWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
     case kMsgTopBarClick:
         /* 顶栏被点了一下：用户已经用完，立即收回。
            便签编辑器开着时不动——那时候绳子本来就要一直展开。 */
+        /* 常驻显示不参与顶边单击收起（议题 #313）。 */
+        if (!plugin_ || plugin_->config().displayMode == kDisplayAlways) {
+            return 0;
+        }
         topBarSuppressed_ = true;
         if (expand_ > 0.5f && !editingNote_) {
-            if (plugin_ && plugin_->config().displayMode != kDisplayHover) {
-                /* 快捷键/常驻模式：顶栏点击也是一次手动隐藏。 */
+            if (plugin_->config().displayMode == kDisplayHotkey) {
+                /* 快捷键模式：顶栏点击也是一次手动隐藏。 */
                 manuallyHidden_ = true;
             }
             Collapse();
